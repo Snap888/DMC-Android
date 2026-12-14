@@ -263,4 +263,14 @@ This is an **unofficial fan project**. It is not affiliated with, endorsed or sp
 - You must own a legal copy of the PC game to use this project.
 - The Steam API is replaced by an independent, clean-room implementation; no Steam or third-party DRM code is included.
 
+---
+
+## License
+
+The original code in this repository is released under the [MIT License](LICENSE).
+
+Third-party components (DXVK, FFmpeg, Mesa Turnip, libadrenotools, pcrecomp, libogg/libvorbis) keep their own
+licenses. The MIT License covers this project's code only; it grants no rights to *DmC: Devil May Cry* or any
+other Capcom or Ninja Theory property.
+
 
