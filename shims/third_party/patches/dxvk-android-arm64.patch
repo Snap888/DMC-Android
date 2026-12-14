@@ -1,0 +1,716 @@
+diff --git a/build-android-arm64.txt b/build-android-arm64.txt
+new file mode 100644
+index 0000000..d6e4fbf
+--- /dev/null
++++ b/build-android-arm64.txt
+@@ -0,0 +1,25 @@
++[constants]
++ndk_bin = 'D:/AndroidTools/android-sdk/ndk/27.1.12297006/toolchains/llvm/prebuilt/windows-x86_64/bin'
++sysroot = 'D:/AndroidTools/android-sdk/ndk/27.1.12297006/toolchains/llvm/prebuilt/windows-x86_64/sysroot'
++triple  = 'aarch64-linux-android28'
++
++[binaries]
++c         = [ndk_bin + '/clang.exe', '--target=' + triple]
++cpp       = [ndk_bin + '/clang++.exe', '--target=' + triple]
++ar        = ndk_bin + '/llvm-ar.exe'
++strip     = ndk_bin + '/llvm-strip.exe'
++glslang   = 'D:/AndroidTools/glslang-16.6.0/bin/glslangValidator.exe'
++python3   = 'C:/Python314/python.exe'
++pkgconfig = 'false'
++
++[built-in options]
++c_args        = ['--sysroot=' + sysroot, '-D__ANDROID_API__=28', '-fPIC']
++cpp_args      = ['--sysroot=' + sysroot, '-D__ANDROID_API__=28', '-fPIC']
++c_link_args   = ['--sysroot=' + sysroot, '-fuse-ld=lld']
++cpp_link_args = ['--sysroot=' + sysroot, '-fuse-ld=lld']
++
++[host_machine]
++system     = 'android'
++cpu_family = 'aarch64'
++cpu        = 'armv8-a'
++endian     = 'little'
+diff --git a/meson.build b/meson.build
+index d7d4406..12a52c1 100644
+--- a/meson.build
++++ b/meson.build
+@@ -121,20 +121,24 @@ if platform == 'windows'
+   dxvk_name_prefix = ''
+   compiler_args += ['-DDXVK_WSI_WIN32']
+ else
+-  dxvk_abi_version = '0'
+-  dxvk_version_raw = meson.project_version().strip('v').split('.')
+-  dxvk_version = [ dxvk_version_raw[0] ]
+-  foreach i : [ 1, 2 ]
+-    padded = dxvk_version_raw[i]
+-    if padded.to_int() < 10
+-      padded = '0' + padded
+-    endif
+-    dxvk_version += [ padded ]
+-  endforeach
+-  dxvk_so_version = {'version': dxvk_abi_version + '.' + dxvk_version[0] + dxvk_version[1] + dxvk_version[2]}
++  if get_option('dxvk_native_wsi') == 'android' or platform == 'android'
++    dxvk_so_version = {}
++  else
++    dxvk_abi_version = '0'
++    dxvk_version_raw = meson.project_version().strip('v').split('.')
++    dxvk_version = [ dxvk_version_raw[0] ]
++    foreach i : [ 1, 2 ]
++      padded = dxvk_version_raw[i]
++      if padded.to_int() < 10
++        padded = '0' + padded
++      endif
++      dxvk_version += [ padded ]
++    endforeach
++    dxvk_so_version = {'version': dxvk_abi_version + '.' + dxvk_version[0] + dxvk_version[1] + dxvk_version[2]}
++  endif
+ 
+-  wrc           = find_program('touch')
+-  wrc_generator = generator(wrc, output : [ '@BASENAME@_ignored.h' ], arguments : [ '@OUTPUT@' ] )
++  py3           = find_program('python3', 'python')
++  wrc_generator = generator(py3, output : [ '@BASENAME@_ignored.h' ], arguments : [ '-c', 'open(r"@OUTPUT@", "w").close()' ] )
+ 
+   dxvk_include_dirs += [
+     './include/native',
+@@ -142,25 +146,29 @@ else
+     './include/native/directx'
+   ]
+ 
+-  lib_sdl2 = dependency('SDL2', required: false)
+-  lib_glfw = dependency('glfw', required: false)
+-  if lib_sdl2.found()
+-    compiler_args += ['-DDXVK_WSI_SDL2']
+-  endif
+-  if lib_glfw.found()
+-    compiler_args += ['-DDXVK_WSI_GLFW']
+-  endif
+-  if (not lib_sdl2.found() and not lib_glfw.found())
+-    error('SDL2 or GLFW are required to build dxvk-native')
++  if get_option('dxvk_native_wsi') == 'android' or platform == 'android'
++    compiler_args += ['-DDXVK_WSI_ANDROID', '-DVK_USE_PLATFORM_ANDROID_KHR']
++    link_args += ['-landroid', '-llog', '-ldl', '-static-libstdc++']
++  else
++    lib_sdl2 = dependency('SDL2', required: false)
++    lib_glfw = dependency('glfw', required: false)
++    if lib_sdl2.found()
++      compiler_args += ['-DDXVK_WSI_SDL2']
++    endif
++    if lib_glfw.found()
++      compiler_args += ['-DDXVK_WSI_GLFW']
++    endif
++    if (not lib_sdl2.found() and not lib_glfw.found())
++      error('SDL2 or GLFW are required to build dxvk-native')
++    endif
++    link_args += [
++      '-static-libgcc',
++      '-static-libstdc++',
++    ]
+   endif
+-  
++
+   dxvk_name_prefix = 'dxvk_'
+   dxvk_pkg_prefix = 'dxvk-'
+-
+-  link_args += [
+-    '-static-libgcc',
+-    '-static-libstdc++',
+-  ]
+ endif
+ 
+ dxvk_include_path = include_directories(dxvk_include_dirs)
+diff --git a/src/d3d9/d3d9_include.h b/src/d3d9/d3d9_include.h
+index df35f10..1419fc9 100644
+--- a/src/d3d9/d3d9_include.h
++++ b/src/d3d9/d3d9_include.h
+@@ -48,8 +48,8 @@
+ #define D3DSWAPEFFECT_COPY_VSYNC 4
+ #endif
+ 
+-// MinGW headers are broken. Who'dve guessed?
+-#ifndef _MSC_VER
++// MinGW headers < v12 & DXVK Native headers omit _D3DDEVINFO_RESOURCEMANAGER.
++#if !defined(_MSC_VER) && (!defined(__MINGW64_VERSION_MAJOR) || __MINGW64_VERSION_MAJOR < 12)
+ typedef struct _D3DDEVINFO_RESOURCEMANAGER
+ {
+   char dummy;
+diff --git a/src/dxvk/dxvk_cmdlist.cpp b/src/dxvk/dxvk_cmdlist.cpp
+index 3bd3aa9..ee79fe9 100644
+--- a/src/dxvk/dxvk_cmdlist.cpp
++++ b/src/dxvk/dxvk_cmdlist.cpp
+@@ -359,7 +359,37 @@ namespace dxvk {
+ 
+   
+   VkResult DxvkCommandList::synchronizeFence() {
++#ifdef __ANDROID__
++    /* Wait in bounded 2s slices instead of ~0ull so Android/Mesa Turnip KGSL
++     * wait-timestamp conversions or EINTR interruptions never return a spurious
++     * VK_TIMEOUT on a healthy GPU frame, while still surfacing true GPU stalls. */
++    constexpr uint64_t kSliceNs = 2000000000ull;
++    uint32_t timeoutCount = 0u;
++    while (true) {
++      VkResult status = m_vkd->vkWaitForFences(
++        m_vkd->device(), 1, &m_fence, VK_TRUE, kSliceNs);
++      if (status != VK_TIMEOUT) {
++        if (status != VK_SUCCESS) {
++          Logger::err(str::format("DxvkCommandList: vkWaitForFences failed: ", status));
++        } else if (timeoutCount >= 2u) {
++          Logger::warn(str::format("DxvkCommandList: GPU fence completed after ",
++            timeoutCount * 2u, "s stall"));
++        }
++        return status;
++      }
++      timeoutCount++;
++      if (timeoutCount == 2u || timeoutCount == 5u || timeoutCount == 10u) {
++        Logger::warn(str::format("DxvkCommandList: GPU fence wait exceeded ",
++          timeoutCount * 2u, "s"));
++      }
++      if (timeoutCount >= 10u) {
++        Logger::err("DxvkCommandList: GPU fence timed out after 20s; recovering");
++        return VK_TIMEOUT;
++      }
++    }
++#else
+     return m_vkd->vkWaitForFences(m_vkd->device(), 1, &m_fence, VK_TRUE, ~0ull);
++#endif
+   }
+ 
+ 
+diff --git a/src/dxvk/dxvk_presenter.cpp b/src/dxvk/dxvk_presenter.cpp
+index 5bfb053..8aad3b4 100644
+--- a/src/dxvk/dxvk_presenter.cpp
++++ b/src/dxvk/dxvk_presenter.cpp
+@@ -52,9 +52,28 @@ namespace dxvk {
+ 
+     // Don't acquire more than one image at a time
+     if (m_acquireStatus == VK_NOT_READY) {
++#ifdef __ANDROID__
++      /* Bound Android BLASTBufferQueue dequeue wait to 5s so a stalled surface
++       * cannot hang RenderingThread permanently. */
++      constexpr uint64_t kAcquireTimeoutNs = 5000000000ull;
++      m_acquireStatus = m_vkd->vkAcquireNextImageKHR(m_vkd->device(),
++        m_swapchain, kAcquireTimeoutNs,
++        sync.acquire, VK_NULL_HANDLE, &m_imageIndex);
++      if (m_acquireStatus == VK_TIMEOUT) {
++        Logger::warn("Presenter::acquireNextImage: vkAcquireNextImageKHR timed out (5s); forcing swapchain recreate");
++        m_acquireStatus = VK_ERROR_OUT_OF_DATE_KHR;
++      }
++      /* On Android landscape surfaces (portrait hardware panels rotated 90/270),
++       * SurfaceFlinger handles IDENTITY preTransform in hardware but reports
++       * VK_SUBOPTIMAL_KHR on every frame; avoid destroying/recreating the swapchain
++       * every frame while still recreating on VK_ERROR_OUT_OF_DATE_KHR. */
++      if (m_acquireStatus == VK_SUBOPTIMAL_KHR)
++        m_acquireStatus = VK_SUCCESS;
++#else
+       m_acquireStatus = m_vkd->vkAcquireNextImageKHR(m_vkd->device(),
+         m_swapchain, std::numeric_limits<uint64_t>::max(),
+         sync.acquire, VK_NULL_HANDLE, &m_imageIndex);
++#endif
+     }
+ 
+     if (m_acquireStatus != VK_SUCCESS && m_acquireStatus != VK_SUBOPTIMAL_KHR)
+@@ -93,6 +112,10 @@ namespace dxvk {
+ 
+     VkResult status = m_vkd->vkQueuePresentKHR(
+       m_device->queues().graphics.queueHandle, &info);
++#ifdef __ANDROID__
++    if (status == VK_SUBOPTIMAL_KHR)
++      status = VK_SUCCESS;
++#endif
+ 
+     if (status != VK_SUCCESS && status != VK_SUBOPTIMAL_KHR)
+       return status;
+@@ -104,9 +127,22 @@ namespace dxvk {
+ 
+     sync = m_semaphores.at(m_frameIndex);
+ 
++#ifdef __ANDROID__
++    constexpr uint64_t kPrefetchAcquireTimeoutNs = 5000000000ull;
++    m_acquireStatus = m_vkd->vkAcquireNextImageKHR(m_vkd->device(),
++      m_swapchain, kPrefetchAcquireTimeoutNs,
++      sync.acquire, VK_NULL_HANDLE, &m_imageIndex);
++    if (m_acquireStatus == VK_TIMEOUT) {
++      Logger::warn("Presenter::presentImage: prefetch vkAcquireNextImageKHR timed out (5s); deferring acquire");
++      m_acquireStatus = VK_NOT_READY;
++    } else if (m_acquireStatus == VK_SUBOPTIMAL_KHR) {
++      m_acquireStatus = VK_SUCCESS;
++    }
++#else
+     m_acquireStatus = m_vkd->vkAcquireNextImageKHR(m_vkd->device(),
+       m_swapchain, std::numeric_limits<uint64_t>::max(),
+       sync.acquire, VK_NULL_HANDLE, &m_imageIndex);
++#endif
+ 
+     return status;
+   }
+diff --git a/src/dxvk/dxvk_queue.cpp b/src/dxvk/dxvk_queue.cpp
+index 7273a37..3b903a3 100644
+--- a/src/dxvk/dxvk_queue.cpp
++++ b/src/dxvk/dxvk_queue.cpp
+@@ -141,12 +141,14 @@ namespace dxvk {
+       if (entry.status)
+         entry.status->result = entry.result;
+       
+-      // On success, pass it on to the queue thread
++      // On success (or any present entry so SyncFrameLatency never deadlocks),
++      // pass it on to the queue thread.
+       lock = std::unique_lock<dxvk::mutex>(m_mutex);
+ 
+       bool doForward = (entry.result == VK_SUCCESS) ||
+-        (entry.present.presenter != nullptr && entry.result != VK_ERROR_DEVICE_LOST);
++        (entry.present.presenter != nullptr);
+ 
++      bool needDeviceIdle = false;
+       if (doForward) {
+         m_finishQueue.push(std::move(entry));
+       } else {
+@@ -154,11 +156,21 @@ namespace dxvk {
+         m_lastError = entry.result;
+ 
+         if (m_lastError != VK_ERROR_DEVICE_LOST)
+-          m_device->waitForIdle();
++          needDeviceIdle = true;
+       }
+ 
+       m_submitQueue.pop();
+       m_submitCond.notify_all();
++
++      if (needDeviceIdle) {
++        /* Never call m_device->waitForIdle() here: it locks m_mutex and waits
++         * for m_submitQueue.empty(), which self-deadlocks submitCmdLists(). */
++        lock.unlock();
++        lockDeviceQueue();
++        m_device->vkd()->vkDeviceWaitIdle(m_device->vkd()->device());
++        unlockDeviceQueue();
++        lock.lock();
++      }
+     }
+   }
+   
+@@ -193,10 +205,25 @@ namespace dxvk {
+           status = entry.submit.cmdList->synchronizeFence();
+         
+         if (status != VK_SUCCESS) {
+-          m_lastError = status;
+-
+-          if (status != VK_ERROR_DEVICE_LOST)
+-            m_device->waitForIdle();
++          Logger::err(str::format("DxvkSubmissionQueue: Fence sync failed: ", status));
++
++          if (status != VK_ERROR_DEVICE_LOST) {
++            /* Never call m_device->waitForIdle() from finishCmdLists()!
++             * m_finishQueue still contains the active entry until line 217, so
++             * waiting for m_finishQueue.empty() self-deadlocks dxvk-queue forever
++             * and freezes RenderingThread inside SyncFrameLatency(). */
++            lockDeviceQueue();
++            VkResult idleStatus = m_device->vkd()->vkDeviceWaitIdle(m_device->vkd()->device());
++            unlockDeviceQueue();
++
++            if (status == VK_TIMEOUT && idleStatus == VK_SUCCESS) {
++              Logger::warn("DxvkSubmissionQueue: Recovered from VK_TIMEOUT via vkDeviceWaitIdle");
++            } else {
++              m_lastError = (idleStatus != VK_SUCCESS) ? idleStatus : status;
++            }
++          } else {
++            m_lastError = status;
++          }
+         }
+       } else if (entry.present.presenter != nullptr) {
+         // Signal the frame and then immediately destroy the reference.
+diff --git a/src/util/log/log.cpp b/src/util/log/log.cpp
+index 6367f87..2235750 100644
+--- a/src/util/log/log.cpp
++++ b/src/util/log/log.cpp
+@@ -1,5 +1,9 @@
+ #include <utility>
+ 
++#ifdef __ANDROID__
++#include <dlfcn.h>
++#endif
++
+ #include "log.h"
+ 
+ #include "../util_env.h"
+@@ -82,6 +86,13 @@ namespace dxvk {
+             m_wineLogOutput(adjusted.c_str());
+           else
+             std::cerr << adjusted;
++#elif defined(__ANDROID__)
++          using PfnAndroidLog = int (*)(int, const char*, const char*, ...);
++          static PfnAndroidLog s_alog = reinterpret_cast<PfnAndroidLog>(dlsym(RTLD_DEFAULT, "__android_log_print"));
++          if (s_alog)
++            s_alog(4 /* ANDROID_LOG_INFO */, "DXVK", "%s%s", prefix, line.c_str());
++          else
++            std::cerr << adjusted;
+ #else
+           std::cerr << adjusted;
+ #endif
+diff --git a/src/util/util_env.cpp b/src/util/util_env.cpp
+index c86c3ab..4d69f63 100644
+--- a/src/util/util_env.cpp
++++ b/src/util/util_env.cpp
+@@ -90,9 +90,11 @@ namespace dxvk::env {
+ #elif defined(__linux__)
+     std::array<char, PATH_MAX> exePath = {};
+ 
+-    size_t count = readlink("/proc/self/exe", exePath.data(), exePath.size());
++    ssize_t count = readlink("/proc/self/exe", exePath.data(), exePath.size());
++    if (count <= 0)
++      return "DMC-DevilMayCry";
+ 
+-    return std::string(exePath.begin(), exePath.begin() + count);
++    return std::string(exePath.begin(), exePath.begin() + static_cast<size_t>(count));
+ #elif defined(__FreeBSD__)
+     int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PATHNAME, getpid()};
+     char exePath[PATH_MAX] = {};
+diff --git a/src/vulkan/vulkan_loader.cpp b/src/vulkan/vulkan_loader.cpp
+index 17e9b62..e6f2f54 100644
+--- a/src/vulkan/vulkan_loader.cpp
++++ b/src/vulkan/vulkan_loader.cpp
+@@ -1,3 +1,4 @@
++#include <cstdlib>
+ #include <tuple>
+ 
+ #include "vulkan_loader.h"
+@@ -10,6 +11,30 @@
+ namespace dxvk::vk {
+ 
+   static std::pair<HMODULE, PFN_vkGetInstanceProcAddr> loadVulkanLibrary() {
++#ifndef _WIN32
++    if (const char* procHex = std::getenv("DXVK_VK_GET_INSTANCE_PROC_ADDR")) {
++      if (procHex[0] != '\0') {
++        uintptr_t addr = static_cast<uintptr_t>(std::strtoull(procHex, nullptr, 16));
++        if (addr != 0) {
++          Logger::info(str::format("Vulkan: Using preloaded vkGetInstanceProcAddr @ 0x", std::hex, addr));
++          return std::make_pair(nullptr, reinterpret_cast<PFN_vkGetInstanceProcAddr>(addr));
++        }
++      }
++    }
++    if (const char* customVk = std::getenv("DXVK_VULKAN_LIB")) {
++      if (customVk[0] != '\0') {
++        HMODULE library = LoadLibraryA(customVk);
++        if (library) {
++          auto proc = GetProcAddress(library, "vkGetInstanceProcAddr");
++          if (proc) {
++            Logger::info(str::format("Vulkan: Loaded custom driver ", customVk));
++            return std::make_pair(library, reinterpret_cast<PFN_vkGetInstanceProcAddr>(proc));
++          }
++          FreeLibrary(library);
++        }
++      }
++    }
++#endif
+     static const std::array<const char*, 2> dllNames = {{
+ #ifdef _WIN32
+       "winevulkan.dll",
+diff --git a/src/wsi/android/wsi_android.cpp b/src/wsi/android/wsi_android.cpp
+new file mode 100644
+index 0000000..40b678b
+--- /dev/null
++++ b/src/wsi/android/wsi_android.cpp
+@@ -0,0 +1,252 @@
++#if defined(DXVK_WSI_ANDROID)
++
++#include "../wsi_platform.h"
++#include "../wsi_monitor.h"
++#include "../wsi_window.h"
++#include "../../util/log/log.h"
++#include "../../util/util_error.h"
++#include "../../util/util_string.h"
++
++#include <android/native_window.h>
++#include <vulkan/vulkan.h>
++#include <vulkan/vulkan_android.h>
++
++#include <algorithm>
++#include <array>
++#include <cstdlib>
++#include <cstring>
++
++namespace dxvk::wsi {
++
++  namespace {
++    struct AndroidDisplaySize {
++      uint32_t width;
++      uint32_t height;
++    };
++
++    AndroidDisplaySize queryPreferredSize(HWND hWindow) {
++      uint32_t w = 1280u;
++      uint32_t h = 720u;
++
++      if (hWindow != nullptr) {
++        auto* win = reinterpret_cast<ANativeWindow*>(hWindow);
++        int32_t aw = ANativeWindow_getWidth(win);
++        int32_t ah = ANativeWindow_getHeight(win);
++        if (aw > 0 && ah > 0) {
++          w = static_cast<uint32_t>(aw);
++          h = static_cast<uint32_t>(ah);
++          return { w, h };
++        }
++      }
++
++      const char* ew = std::getenv("DMC_SURFACE_WIDTH");
++      const char* eh = std::getenv("DMC_SURFACE_HEIGHT");
++      if (ew && eh) {
++        int iw = std::atoi(ew);
++        int ih = std::atoi(eh);
++        if (iw >= 320 && ih >= 240) {
++          w = static_cast<uint32_t>(iw);
++          h = static_cast<uint32_t>(ih);
++        }
++      }
++      if (w < h) std::swap(w, h);
++      return { w, h };
++    }
++  }
++
++  class AndroidWsiDriver : public WsiDriver {
++  public:
++    AndroidWsiDriver() {
++      Logger::info("Android WSI: Initialized native ANativeWindow + VK_KHR_android_surface driver");
++    }
++
++    ~AndroidWsiDriver() override = default;
++
++    std::vector<const char*> getInstanceExtensions() override {
++      return {
++        VK_KHR_SURFACE_EXTENSION_NAME,
++        VK_KHR_ANDROID_SURFACE_EXTENSION_NAME,
++      };
++    }
++
++    HMONITOR getDefaultMonitor() override {
++      return reinterpret_cast<HMONITOR>(uintptr_t(1));
++    }
++
++    HMONITOR enumMonitors(uint32_t index) override {
++      return (index == 0) ? getDefaultMonitor() : nullptr;
++    }
++
++    HMONITOR enumMonitors(const LUID* adapterLUID[], uint32_t numLUIDs, uint32_t index) override {
++      (void)adapterLUID;
++      (void)numLUIDs;
++      return enumMonitors(index);
++    }
++
++    bool getDisplayName(HMONITOR hMonitor, WCHAR (&Name)[32]) override {
++      if (!hMonitor)
++        return false;
++      static const char kName[] = "\\\\.\\DISPLAY1";
++      std::memset(Name, 0, sizeof(Name));
++      for (size_t i = 0; kName[i] && i < 31; ++i)
++        Name[i] = static_cast<WCHAR>(kName[i]);
++      return true;
++    }
++
++    bool getDesktopCoordinates(HMONITOR hMonitor, RECT* pRect) override {
++      if (!hMonitor || !pRect)
++        return false;
++      auto sz = queryPreferredSize(m_lastWindow);
++      pRect->left   = 0;
++      pRect->top    = 0;
++      pRect->right  = static_cast<LONG>(sz.width);
++      pRect->bottom = static_cast<LONG>(sz.height);
++      return true;
++    }
++
++    bool getDisplayMode(HMONITOR hMonitor, uint32_t modeNumber, WsiMode* pMode) override {
++      if (!hMonitor || !pMode)
++        return false;
++      auto nativeSz = queryPreferredSize(m_lastWindow);
++      const std::array<AndroidDisplaySize, 4> modes = {{
++        nativeSz,
++        { 1280u, 720u },
++        { 1600u, 900u },
++        { 1920u, 1080u },
++      }};
++      if (modeNumber >= modes.size())
++        return false;
++      pMode->width        = modes[modeNumber].width;
++      pMode->height       = modes[modeNumber].height;
++      pMode->refreshRate  = WsiRational{ 60000u, 1000u };
++      pMode->bitsPerPixel = 32u;
++      pMode->interlaced   = false;
++      return true;
++    }
++
++    bool getCurrentDisplayMode(HMONITOR hMonitor, WsiMode* pMode) override {
++      return getDisplayMode(hMonitor, 0, pMode);
++    }
++
++    bool getDesktopDisplayMode(HMONITOR hMonitor, WsiMode* pMode) override {
++      return getDisplayMode(hMonitor, 0, pMode);
++    }
++
++    WsiEdidData getMonitorEdid(HMONITOR hMonitor) override {
++      (void)hMonitor;
++      return { };
++    }
++
++    void getWindowSize(HWND hWindow, uint32_t* pWidth, uint32_t* pHeight) override {
++      if (hWindow)
++        m_lastWindow = hWindow;
++      auto sz = queryPreferredSize(hWindow ? hWindow : m_lastWindow);
++      if (pWidth)  *pWidth  = sz.width;
++      if (pHeight) *pHeight = sz.height;
++    }
++
++    void resizeWindow(HWND hWindow, DxvkWindowState* pState, uint32_t width, uint32_t height) override {
++      (void)hWindow;
++      (void)pState;
++      (void)width;
++      (void)height;
++    }
++
++    bool setWindowMode(HMONITOR hMonitor, HWND hWindow, const WsiMode& mode) override {
++      (void)hMonitor;
++      (void)hWindow;
++      (void)mode;
++      return true;
++    }
++
++    bool enterFullscreenMode(HMONITOR hMonitor, HWND hWindow, DxvkWindowState* pState, bool modeSwitch) override {
++      (void)hMonitor;
++      (void)hWindow;
++      (void)pState;
++      (void)modeSwitch;
++      return true;
++    }
++
++    bool leaveFullscreenMode(HWND hWindow, DxvkWindowState* pState, bool restoreCoordinates) override {
++      (void)hWindow;
++      (void)pState;
++      (void)restoreCoordinates;
++      return true;
++    }
++
++    bool restoreDisplayMode() override {
++      return true;
++    }
++
++    HMONITOR getWindowMonitor(HWND hWindow) override {
++      if (hWindow)
++        m_lastWindow = hWindow;
++      return getDefaultMonitor();
++    }
++
++    bool isWindow(HWND hWindow) override {
++      return hWindow != nullptr;
++    }
++
++    bool isMinimized(HWND hWindow) override {
++      (void)hWindow;
++      return false;
++    }
++
++    bool isOccluded(HWND hWindow) override {
++      (void)hWindow;
++      return false;
++    }
++
++    void updateFullscreenWindow(HMONITOR hMonitor, HWND hWindow, bool forceTopmost) override {
++      (void)hMonitor;
++      (void)hWindow;
++      (void)forceTopmost;
++    }
++
++    VkResult createSurface(
++            HWND                      hWindow,
++            PFN_vkGetInstanceProcAddr pfnVkGetInstanceProcAddr,
++            VkInstance                instance,
++            VkSurfaceKHR*             pSurface) override {
++      if (!hWindow || !pfnVkGetInstanceProcAddr || !instance || !pSurface)
++        return VK_ERROR_INITIALIZATION_FAILED;
++
++      m_lastWindow = hWindow;
++      auto fnCreate = reinterpret_cast<PFN_vkCreateAndroidSurfaceKHR>(
++        pfnVkGetInstanceProcAddr(instance, "vkCreateAndroidSurfaceKHR"));
++      if (!fnCreate) {
++        Logger::err("Android WSI: vkCreateAndroidSurfaceKHR not found in Vulkan instance");
++        return VK_ERROR_EXTENSION_NOT_PRESENT;
++      }
++
++      VkAndroidSurfaceCreateInfoKHR info = { };
++      info.sType  = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR;
++      info.pNext  = nullptr;
++      info.flags  = 0;
++      info.window = reinterpret_cast<ANativeWindow*>(hWindow);
++
++      VkResult vr = fnCreate(instance, &info, nullptr, pSurface);
++      if (vr != VK_SUCCESS) {
++        Logger::err(str::format("Android WSI: vkCreateAndroidSurfaceKHR failed: ", vr));
++      }
++      return vr;
++    }
++
++  private:
++    HWND m_lastWindow = nullptr;
++  };
++
++  static bool createAndroidWsiDriver(WsiDriver** driver) {
++    *driver = new AndroidWsiDriver();
++    return true;
++  }
++
++  WsiBootstrap AndroidWSI = {
++    "Android",
++    createAndroidWsiDriver
++  };
++
++}
++
++#endif
+diff --git a/src/wsi/meson.build b/src/wsi/meson.build
+index 4cfb13a..e6653c3 100644
+--- a/src/wsi/meson.build
++++ b/src/wsi/meson.build
+@@ -10,11 +10,12 @@ wsi_src = [
+   'glfw/wsi_monitor_glfw.cpp',
+   'glfw/wsi_platform_glfw.cpp',
+   'glfw/wsi_window_glfw.cpp',
++  'android/wsi_android.cpp',
+ ]
+ 
+ wsi_deps = [ dep_displayinfo ]
+ 
+-if platform != 'windows'
++if platform != 'windows' and get_option('dxvk_native_wsi') != 'android'
+   wsi_deps += [
+     lib_sdl2.partial_dependency(compile_args: true, includes: true),
+     lib_glfw.partial_dependency(compile_args: true, includes: true),
+diff --git a/src/wsi/wsi_platform.cpp b/src/wsi/wsi_platform.cpp
+index 76e72f0..3858805 100644
+--- a/src/wsi/wsi_platform.cpp
++++ b/src/wsi/wsi_platform.cpp
+@@ -17,6 +17,9 @@ namespace dxvk::wsi {
+ #endif
+ #if defined(DXVK_WSI_GLFW)
+     &GlfwWSI,
++#endif
++#if defined(DXVK_WSI_ANDROID)
++    &AndroidWSI,
+ #endif
+   };
+ 
+@@ -30,6 +33,8 @@ namespace dxvk::wsi {
+         // for other platforms however we _need_ to know which WSI to use!
+ #if defined(DXVK_WSI_WIN32)
+         hint = "Win32";
++#elif defined(DXVK_WSI_ANDROID)
++        hint = "Android";
+ #else
+         throw DxvkError("DXVK_WSI_DRIVER environment variable unset");
+ #endif
+diff --git a/src/wsi/wsi_platform.h b/src/wsi/wsi_platform.h
+index 50794bf..d42c926 100644
+--- a/src/wsi/wsi_platform.h
++++ b/src/wsi/wsi_platform.h
+@@ -110,6 +110,9 @@ namespace dxvk::wsi {
+ #if defined(DXVK_WSI_GLFW)
+   extern WsiBootstrap GlfwWSI;
+ #endif
++#if defined(DXVK_WSI_ANDROID)
++  extern WsiBootstrap AndroidWSI;
++#endif
+ 
+   void init();
+   void quit();

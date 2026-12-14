@@ -1,0 +1,12 @@
+[submodule "shims/third_party/dxvk"]
+	path = shims/third_party/dxvk
+	url = https://github.com/doitsujin/dxvk.git
+[submodule "shims/third_party/ffmpeg"]
+	path = shims/third_party/ffmpeg
+	url = https://github.com/FFmpeg/FFmpeg.git
+[submodule "shims/third_party/libadrenotools"]
+	path = shims/third_party/libadrenotools
+	url = https://github.com/bylaws/libadrenotools.git
+[submodule "tools/pcrecomp"]
+	path = tools/pcrecomp
+	url = https://github.com/sp00nznet/pcrecomp.git

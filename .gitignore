@@ -1,0 +1,77 @@
+# =====================================================================
+#  DmC Recomp — only source, build scripts and docs are tracked.
+#  NO retail game files, and nothing generated from them, ever.
+# =====================================================================
+
+# --- Retail game install (bring your own copy) -----------------------
+/Binaries/
+/DevilGame/
+/Engine/
+*.exe
+*.dll
+*.pdb
+*.upk
+*.u
+*.tfc
+*.bik
+*.bnk
+*.wem
+*.pck
+*.xxx
+*.bmp
+*.ico
+/*.ini
+
+# --- Code and data generated from the game binaries ------------------
+#  (lifted C translation units, dispatch tables, rebased DLLs, disassembly
+#   catalogs). Regenerate them locally from your own copy with tools/.
+/recomp/exe/
+/recomp/physx/
+/recomp/apex/
+/recomp/ntjobcode/
+/recomp/recomp_dispatch.c
+/recomp/recomp_decls.h
+/recomp/recomp_sources.cmake
+/tools/rebased/
+/tools/analysis/
+
+# --- Host test outputs -----------------------------------------------
+/tools/obj_*/
+/tools/userdata_*/
+/tools/dxvk_win64/
+/tools/ffmpeg_win64/
+*.dxvk-cache
+*.log
+*.o
+*.obj
+__pycache__/
+*.pyc
+
+# --- Android build outputs -------------------------------------------
+/android/build/
+/android/.gradle/
+/android/app/build/
+/android/app/.cxx/
+/android/local.properties
+/android/release/
+*.apk
+*.aab
+*.idsig
+*.jks
+*.keystore
+
+# --- Third-party leftovers (Turnip is shipped from jniLibs) ----------
+/shims/third_party/turnip/*.zip
+/shims/third_party/turnip/*.so
+
+# --- Editors / OS ----------------------------------------------------
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# --- Screenshots of game frames (copyrighted imagery) ----------------
+/tools/*.png
+/tools/*.jpg

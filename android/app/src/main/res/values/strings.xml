@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">DmC Recomp</string>
+    <string name="launcher_title">DEVIL MAY CRY</string>
+    <string name="launcher_tagline">ANDROID NATIVE PORT</string>
+    <string name="launcher_subtitle">Static x86-32 Recompilation • ARM64 Native (DXVK Vulkan)</string>
+    <string name="cd_game_logo">Game logo from your DmC install</string>
+    <string name="chip_arch">ARM64</string>
+    <string name="chip_vulkan">VULKAN • TURNIP</string>
+    <string name="chip_version_fmt">v%1$s</string>
+    <string name="section_game_folder">Game Folder</string>
+    <string name="section_graphics">Graphics</string>
+    <string name="section_options">Controls &amp; Options</string>
+    <string name="section_device">Device</string>
+    <string name="gamepad_touch">🎮 No controller detected — native 1-tap touch combat HUD will be used.</string>
+    <string name="gamepad_physical">🎮 Physical controller connected — touch gamepad hidden in game.</string>
+    <string name="hint_rotate">The screen rotates to landscape when the game starts.</string>
+    <string name="status_rotating">Rotating to landscape…</string>
+    <string name="made_by">Made by Sinn</string>
+    <string name="watermark_text">MADE BY SINN</string>
+    <string name="copyright_fmt">© %1$d Sinn • All rights reserved</string>
+    <string name="disclaimer">Unofficial fan port. DmC: Devil May Cry is a trademark of its respective owners. No game files are included — use your own legally purchased copy.</string>
+    <string name="storage_banner_text">All Files Access is needed to map your read-only DmC PC folder directly.</string>
+    <string name="btn_grant_storage">Grant Access</string>
+    <string name="btn_select_game_dir">Select Game Folder</string>
+    <string name="btn_start">START</string>
+    <string name="status_no_folder">No game folder selected. Pick the root folder containing Binaries/, DevilGame/, and Engine/.</string>
+    <string name="status_validating_dir">Validating SHA-256 of DMC-DevilMayCry.exe, 15 middleware DLLs, and UE3 assets…</string>
+    <string name="status_starting">Preparing Arena…</string>
+    <string name="status_ready_idle">Select a verified DmC PC folder to begin.</string>
+    <string name="err_tree_path_resolve">Unable to resolve selected folder to a direct storage path. Grant All Files Access and pick from Internal/SD storage.</string>
+    <string name="label_dlc_section">Detected DLCs</string>
+    <string name="label_preset">Graphics Preset</string>
+    <string name="label_fps_cap">Framerate Cap</string>
+    <string name="chk_skip_movies">Skip Intro Movies (-nomovie)</string>
+    <string name="chk_toggle_stances">1-Tap Angel/Demon Combo Flow (chain Heavy &amp; Boost)</string>
+    <string name="viewport_fmt">Game surface (landscape): %1$d × %2$d</string>
+    <string name="btn_loading_stage_fmt">LOADING %1$d%%</string>
+    <string name="dlc_vergil">Vergil\'s Downfall</string>
+    <string name="dlc_bloody">Bloody Palace</string>
+    <string name="dlc_dante">Classic Dante</string>
+    <string name="dlc_bone">Bone Pack</string>
+    <string name="dlc_samurai">Samurai Pack</string>
+    <string name="dlc_gold">Gold Pack</string>
+</resources>

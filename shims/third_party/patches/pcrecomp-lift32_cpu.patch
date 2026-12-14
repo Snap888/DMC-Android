@@ -1,0 +1,695 @@
+diff --git a/tools/lift/lift32_cpu.py b/tools/lift/lift32_cpu.py
+index b62b2d3..5008405 100644
+--- a/tools/lift/lift32_cpu.py
++++ b/tools/lift/lift32_cpu.py
+@@ -134,7 +134,7 @@ for _half, _hi in (("l", False), ("h", True)):
+ # cache hint, which a host that is not managing the guest cache can ignore.
+ # They are all a 128-bit copy here.
+ SSE_MOV128 = frozenset({"movaps", "movups", "movapd", "movupd", "movdqa", "movdqu",
+-                        "movntps", "movntpd", "movntdq"})
++                        "lddqu", "movntps", "movntpd", "movntdq"})
+ 
+ # Mnemonics that are SSE only when an XMM register is involved. `movsd` is also
+ # "move string dword"; `movq`/`movd` and every `p*` op below are also MMX, where
+@@ -157,30 +157,37 @@ SSE_SHIFT = {
+ 
+ SSE_AMBIGUOUS = (SSE_AMBIGUOUS | frozenset(SSE_PINT) | frozenset(SSE_PSAT)
+                  | frozenset(SSE_PCMP)
++                 | frozenset({"pmaxsw", "pminsw", "pmaxub", "pminub", "pavgb", "pavgw",
++                              "pmulhw", "pmulhuw", "pmuludq", "psadbw", "pshufw",
++                              "pextrw", "pinsrw"})
+                  | frozenset(k for k in SSE_PUNPCK if k != "punpcklqdq"
+                                                    and k != "punpckhqdq"))
+ 
+ SSE_MNEMONICS = (
+     SSE_MOV128 | SSE_AMBIGUOUS | frozenset(SSE_BITWISE)
+-    | frozenset({"movss", "sqrtss", "sqrtsd", "sqrtps",
+-                 "shufps", "unpcklps", "unpckhps",
++    | frozenset({"movss", "sqrtss", "sqrtsd", "sqrtps", "sqrtpd",
++                 "rsqrtss", "rsqrtps", "rcpss", "rcpps",
++                 "movhlps", "movlhps",
++                 "shufps", "shufpd", "pshufd", "unpcklps", "unpckhps", "unpcklpd", "unpckhpd",
+                  "minps", "maxps", "minpd", "maxpd", "minss", "maxss", "minsd", "maxsd",
+                  "ucomiss", "comiss", "ucomisd", "comisd",
+                  "cvtsi2ss", "cvtsi2sd", "cvttss2si", "cvttsd2si",
+                  "cvtss2si", "cvtsd2si", "cvtss2sd", "cvtsd2ss",
+                  "cvtdq2ps", "cvtps2dq", "cvttps2dq",
+-                 "cvtps2pd", "cvtpd2ps",
++                 "cvtps2pd", "cvtpd2ps", "cvtdq2pd", "cvtpd2dq", "cvttpd2dq",
++                 "cvtpi2ps", "cvtps2pi", "cvttps2pi", "cvtpi2pd", "cvtpd2pi", "cvttpd2pi",
++                 "movdq2q", "movq2dq",
+                  "pextrw", "pinsrw",
+-                 "unpcklpd", "unpckhpd", "unpcklps", "unpckhps",
+-                 "sqrtps", "sqrtpd",
+-                 "minps", "maxps", "minpd", "maxpd",
+-                 "shufps", "shufpd", "pshufd",
+                  "psllw", "pslld", "psllq", "pslldq",
+                  "psrlw", "psrld", "psrlq", "psrldq",
+                  "psraw", "psrad",
+                  "pmullw", "pmaddwd", "pmovmskb", "movmskps", "movmskpd",
+-                 "pshuflw", "pshufhw", "cvtdq2pd",
+-                 "movlps", "movlpd", "movhps", "movhpd"})
++                 "pmaxsw", "pminsw", "pmaxub", "pminub", "pavgb", "pavgw",
++                 "pmulhw", "pmulhuw", "pmuludq", "psadbw",
++                 "pshuflw", "pshufhw",
++                 "movlps", "movlpd", "movhps", "movhpd",
++                 "movsldup", "movshdup", "movddup",
++                 "addsubps", "addsubpd", "haddps", "hsubps", "haddpd", "hsubpd"})
+     | frozenset(SSE_PINT) | frozenset(SSE_PSAT) | frozenset(SSE_PCMP)
+     | frozenset(SSE_PACK) | frozenset(SSE_PUNPCK)
+     | frozenset(o + w for o in SSE_ARITH for w in ("ps", "pd"))
+@@ -236,35 +243,23 @@ class Lifter:
+         self.md.detail = True
+ 
+     def resolve_jumptable(self, table_va):
+-        """Read consecutive dword targets from a jump table.
+-
+-        The old rule - stop at the first entry outside the *current function* -
+-        silently truncated any table whose last arms were recovered as
+-        functions of their own, which on a stripped binary happens constantly:
+-        an arm that is also a branch target gets its own catalog entry, the
+-        clamp ends the containing function there, and every arm past it
+-        disappears.
+-
+-        It cost a day in Mario Kart. The window procedure's table has ten arms;
+-        arm nine, WM_NCCREATE, lives past a neighbour that recovery had called
+-        a function. The lifter emitted nine `goto`s and an `abort()`, so no
+-        window could ever be created - CreateWindowExW returned NULL with
+-        ERROR_NOT_ENOUGH_MEMORY and nothing said why.
+-
+-        The image's own range is the bound that a real table has anyway: the
+-        dword after the last arm is whatever follows it in `.rdata` - here the
+-        byte index table the same switch uses - and is not an address at all.
+-        """
+         targets = []
+         if not self.read_va:
+             return targets
+-        for i in range(256):
++        code_lo = getattr(self, "code_lo", self.image_lo)
++        code_hi = getattr(self, "code_hi", self.image_hi)
++        for i in range(1024):
++            entry_va = (table_va + 4 * i) & 0xFFFFFFFF
++            if self.reloc_vas and entry_va not in self.reloc_vas:
++                break
+             try:
+-                raw = self.read_va(table_va + 4 * i, 4)
++                raw = self.read_va(entry_va, 4)
+             except Exception:
+                 break
++            if len(raw) < 4:
++                break
+             t = int.from_bytes(raw, "little")
+-            if self.in_image(t):
++            if code_lo <= t < code_hi:
+                 targets.append(t)
+             else:
+                 break
+@@ -404,16 +399,92 @@ class Lifter:
+         ea = insn.address
+         nxt = insn.address + insn.size
+ 
+-        # capstone keeps the `lock` prefix in the mnemonic. The instruction
+-        # underneath is the one to translate; the atomicity is in the helper
+-        # the xadd/cmpxchg cases below reach for, and for everything else a
+-        # `lock` on a single store is what the hardware does anyway.
++        # Detect LOCK prefix BEFORE stripping so every locked RMW lowers to C11
++        # __ATOMIC_SEQ_CST atomics (required for weakly-ordered ARM64 threads).
++        is_lock = False
+         if m.startswith("lock "):
++            is_lock = True
+             m = m[5:]
+ 
+         def two(): return ops[0], ops[1]
+         def sz0(): return ops[0].size
+ 
++        # ---- Memory fences, CPUID, RDTSC, PAUSE, CLFLUSH, EMMS ----
++        if m in ("sfence", "lfence", "mfence"):
++            return ["atomic_fence();"]
++        if m == "pause":
++            return ["cpu_pause();"]
++        if m == "cpuid":
++            return ["do_cpuid(c);"]
++        if m == "rdtsc":
++            return ["do_rdtsc(c);"]
++        if m in ("clflush", "emms", "femms"):
++            return [f"/* {m} */"]
++        if m == "clc":
++            return ["c->cf = 0u;"]
++        if m == "stc":
++            return ["c->cf = 1u;"]
++        if m == "cmc":
++            return ["c->cf ^= 1u;"]
++        if m in ("salc", "setalc"):
++            return ["SET8L(c->eax, c->cf ? 0xFFu : 0x00u);"]
++        if m in ("xlat", "xlatb"):
++            return ["SET8L(c->eax, rd8(c->ebx + R8L(c->eax)));"]
++        if m in ("pushal", "pushad"):
++            return ["{ uint32_t _sp = c->esp; push32(c, c->eax); push32(c, c->ecx); push32(c, c->edx); push32(c, c->ebx); push32(c, _sp); push32(c, c->ebp); push32(c, c->esi); push32(c, c->edi); }"]
++        if m in ("popal", "popad"):
++            return ["{ c->edi = pop32(c); c->esi = pop32(c); c->ebp = pop32(c); (void)pop32(c); c->ebx = pop32(c); c->edx = pop32(c); c->ecx = pop32(c); c->eax = pop32(c); }"]
++        if m == "cmpxchg8b":
++            return [f"atomic_cmpxchg8b(c, {self.addr_expr(insn, ops[0])});"]
++
++        # ---- LOCK-prefixed read-modify-write (ARM64 seq_cst atomics) ----
++        if is_lock and ops and ops[0].type == X86_OP_MEM:
++            d = ops[0]
++            sz = d.size
++            bits = sz * 8
++            addr = self.addr_expr(insn, d)
++            if m == "xadd" and len(ops) == 2 and sz in (1, 2, 4):
++                s2 = ops[1]
++                return [f"{{ uint32_t _v = {self.src(insn, s2)}; "
++                        f"uint32_t _old = atomic_xadd{bits}({addr}, (uint{bits}_t)_v); "
++                        f"{self.dst_write(insn, s2, '_old')} "
++                        f"flags_add(c, _old, _v, {sz}); }}"]
++            if m == "cmpxchg" and len(ops) == 2 and sz in (1, 2, 4):
++                s2 = ops[1]
++                acc = {1: "R8L(c->eax)", 2: "R16(c->eax)", 4: "c->eax"}[sz]
++                acc_wr = {1: "SET8L(c->eax, _old);", 2: "SET16(c->eax, _old);", 4: "c->eax = _old;"}[sz]
++                return [f"{{ uint32_t _acc = {acc}; "
++                        f"uint32_t _old = atomic_cmpxchg{bits}({addr}, (uint{bits}_t)_acc, (uint{bits}_t)({self.src(insn, s2)})); "
++                        f"flags_sub(c, _acc, _old, {sz}); if (_old != _acc) {{ {acc_wr} }} }}"]
++            if m == "add" and len(ops) == 2 and sz in (1, 2, 4):
++                v = self.src(insn, ops[1])
++                return [f"{{ uint32_t _v = {v}; uint32_t _old = atomic_xadd{bits}({addr}, (uint{bits}_t)_v); flags_add(c, _old, _v, {sz}); }}"]
++            if m == "sub" and len(ops) == 2 and sz in (1, 2, 4):
++                v = self.src(insn, ops[1])
++                return [f"{{ uint32_t _v = {v}; uint32_t _old = atomic_xsub{bits}({addr}, (uint{bits}_t)_v); flags_sub(c, _old, _v, {sz}); }}"]
++            if m == "and" and len(ops) == 2 and sz in (1, 2, 4):
++                v = self.src(insn, ops[1])
++                return [f"{{ uint32_t _v = {v}; uint32_t _old = atomic_xand{bits}({addr}, (uint{bits}_t)_v); flags_logicz(c, _old & _v, {sz}); }}"]
++            if m in ("or", "xor") and len(ops) == 2 and sz in (1, 2, 4):
++                v = self.src(insn, ops[1])
++                ix = 1 if m == "xor" else 0
++                opch = "^" if m == "xor" else "|"
++                return [f"{{ uint32_t _v = {v}; uint32_t _old = atomic_xor_or{bits}({addr}, (uint{bits}_t)_v, {ix}); flags_logicz(c, _old {opch} _v, {sz}); }}"]
++            if m == "inc" and sz in (1, 2, 4):
++                return [f"{{ uint32_t _old = atomic_xadd{bits}({addr}, 1u); flags_incs(c, _old, {sz}); }}"]
++            if m == "dec" and sz in (1, 2, 4):
++                return [f"{{ uint32_t _old = atomic_xsub{bits}({addr}, 1u); flags_decs(c, _old, {sz}); }}"]
++            if m in ("bts", "btr", "btc") and len(ops) == 2:
++                opnum = {"bts": 1, "btr": 2, "btc": 3}[m]
++                return [f"atomic_bit_string_op(c, {addr}, (int32_t)({self.src(insn, ops[1])}), {opnum});"]
++            if m == "xchg" and len(ops) == 2 and sz in (1, 2, 4):
++                s2 = ops[1]
++                return [f"{{ uint32_t _old = atomic_xchg{bits}({addr}, (uint{bits}_t)({self.src(insn, s2)})); {self.dst_write(insn, s2, '_old')} }}"]
++            if m in ("neg", "not") and sz in (1, 2, 4):
++                if m == "not":
++                    return [f"{{ uint32_t _a = {addr}; uint{bits}_t _o, _n; do {{ _o = rd{bits}(_a); _n = (uint{bits}_t)(~_o); }} while (atomic_cmpxchg{bits}(_a, _o, _n) != _o); }}"]
++                return [f"{{ uint32_t _a = {addr}; uint{bits}_t _o, _n; do {{ _o = rd{bits}(_a); _n = (uint{bits}_t)(0u - _o); }} while (atomic_cmpxchg{bits}(_a, _o, _n) != _o); flags_sub(c, 0u, _o, {sz}); }}"]
++
+         # ---- bit test and friends ----
+         if m in ("bt", "bts", "btr", "btc"):
+             opnum = {"bt": 0, "bts": 1, "btr": 2, "btc": 3}[m]
+@@ -422,28 +493,13 @@ class Lifter:
+             if d.type == X86_OP_MEM:
+                 return ["bit_string_op(c, %s, (int32_t)(%s), %d);"
+                         % (self.addr_expr(insn, d), idx, opnum)]
+-            return ["bit_reg_op(c, &c->%s, %s, %d);"
+-                    % (self.md.reg_name(d.reg), idx, opnum)]
+-
+-        # ---- LOCK-prefixed read-modify-write ----
+-        # Capstone folds the prefix into the mnemonic. Only the forms that turn
+-        # up are here: these are what libstdc++ compiles a reference count to,
+-        # and a game with several threads sharing strings really does race on
+-        # them. Anything else keeps its TODO rather than quietly losing the
+-        # atomicity, which would fail as a use-after-free somewhere unrelated.
+-        if m.startswith("lock "):
+-            base = m[5:]
+-            d, s2 = (ops[0], ops[1]) if len(ops) > 1 else (ops[0], None)
+-            if base in ("add", "xadd") and d.type == X86_OP_MEM and s2 is not None:
+-                addr = self.addr_expr(insn, d)
+-                val = self.src(insn, s2)
+-                out = ["{ uint32_t _old = atomic_xadd32(%s, %s);" % (addr, val)]
+-                if base == "xadd":
+-                    # xadd hands the register the value memory held before.
+-                    out[0] += " " + reg_write(self.md.reg_name(s2.reg), "_old")
+-                out[0] += " flags_add(c, _old, %s, 4); }" % val
+-                return out
+-            return [f"RECOMP_TODO(0x{ea:08X}, \"{m} {insn.op_str}\");"]
++            if opnum == 0:
++                return [f"(void)op_bittest(c, {self._read_dst(insn, d)}, {idx}, {d.size}, 0);"]
++            return [self.dst_write(insn, d, f"op_bittest(c, {self._read_dst(insn, d)}, {idx}, {d.size}, {opnum})")]
++
++        # ---- MMX register ops (when an mm0..mm7 operand is present, not handled by SSE) ----
++        if not m.startswith("cvt") and any(self._is_mm(o) for o in ops) and not any(self._is_xmm(o) for o in ops):
++            return self.mmx(insn)
+ 
+         if m[0] == "f":
+             return self.fpu(insn)
+@@ -470,6 +526,10 @@ class Lifter:
+         if m == "lahf":
+             return ["SET8H(c->eax, (c->sf<<7)|(c->zf<<6)|(c->af<<4)|(c->pf<<2)|2|c->cf);"]
+ 
++        # Privileged control/debug register moves (data-as-code / kernel only)
++        if m == "mov" and any(op.type == X86_OP_REG and self.md.reg_name(op.reg)[:2] in ("cr", "dr", "tr") for op in ops):
++            return [_todo(ea, f"priv {m} {insn.op_str}")]
++
+         # arithmetic / logic
+         if m == "mov":
+             d, s = two(); return [self.dst_write(insn, d, self.src(insn, s))]
+@@ -562,41 +622,56 @@ class Lifter:
+             return ["c->eax = (uint32_t)(int32_t)(int16_t)R16(c->eax);"]
+         if m == "xchg":
+             d, s = two()
++            sz = d.size
++            bits = sz * 8
++            # On x86, xchg with a memory operand ALWAYS asserts implicit LOCK!
++            if d.type == X86_OP_MEM and sz in (1, 2, 4):
++                return [f"{{ uint32_t _old = atomic_xchg{bits}({self.addr_expr(insn, d)}, (uint{bits}_t)({self.src(insn, s)})); "
++                        f"{self.dst_write(insn, s, '_old')} }}"]
++            if s.type == X86_OP_MEM and sz in (1, 2, 4):
++                return [f"{{ uint32_t _old = atomic_xchg{bits}({self.addr_expr(insn, s)}, (uint{bits}_t)({self.src(insn, d)})); "
++                        f"{self.dst_write(insn, d, '_old')} }}"]
+             return [f"{{ uint32_t _t = {self._read_dst(insn,d)}; " +
+                     self.dst_write(insn, d, self.src(insn, s)).rstrip(';') + "; " +
+                     self.dst_write(insn, s, "_t").rstrip(';') + "; }"]
+ 
+-        # xadd / cmpxchg - the interlocked pair.
+-        #
+-        # A game's reference counts and queue indices are these, and a
+-        # recompiled one has as many threads as the original, so they go to
+-        # real atomics in cpu.h rather than a read-modify-write that is right
+-        # until it is not. Only the 32-bit memory form is written out, because
+-        # that is the only one a Win32 compiler emits for Interlocked*.
+-        if m in ("xadd", "cmpxchg") and sz0() == 4:
++        if m in ("xadd", "cmpxchg") and sz0() in (1, 2, 4):
+             d, s = two()
++            sz = sz0()
++            bits = sz * 8
+             if d.type == X86_OP_MEM:
+                 a = self.addr_expr(insn, d)
+                 if m == "xadd":
+-                    return [f"{{ uint32_t _v = {self.src(insn, s)};",
+-                            f"  uint32_t _old = atomic_xadd32({a}, _v);",
+-                            f"  {self.dst_write(insn, s, '_old')}",
+-                            "  flags_add(c, _old, _v, 4); }"]
+-                return [f"{{ uint32_t _old = atomic_cmpxchg32({a}, c->eax, {self.src(insn,s)});",
+-                        "  flags_sub(c, c->eax, _old, 4);",
+-                        "  if (_old != c->eax) c->eax = _old; }"]
++                    return [f"{{ uint32_t _v = {self.src(insn, s)}; "
++                            f"uint32_t _old = atomic_xadd{bits}({a}, (uint{bits}_t)_v); "
++                            f"{self.dst_write(insn, s, '_old')} "
++                            f"flags_add(c, _old, _v, {sz}); }}"]
++                acc = {1: "R8L(c->eax)", 2: "R16(c->eax)", 4: "c->eax"}[sz]
++                acc_wr = {1: "SET8L(c->eax, _old);", 2: "SET16(c->eax, _old);", 4: "c->eax = _old;"}[sz]
++                return [f"{{ uint32_t _acc = {acc}; "
++                        f"uint32_t _old = atomic_cmpxchg{bits}({a}, (uint{bits}_t)_acc, (uint{bits}_t)({self.src(insn, s)})); "
++                        f"flags_sub(c, _acc, _old, {sz}); if (_old != _acc) {{ {acc_wr} }} }}"]
++            if m == "xadd":
++                return [f"{{ uint32_t _a = {self._read_dst(insn, d)}, _b = {self.src(insn, s)}; "
++                        f"uint32_t _r = flags_add(c, _a, _b, {sz}); "
++                        f"{self.dst_write(insn, d, '_r')} {self.dst_write(insn, s, '_a')} }}"]
++            acc = {1: "R8L(c->eax)", 2: "R16(c->eax)", 4: "c->eax"}[sz]
++            acc_wr = {1: "SET8L(c->eax, _old);", 2: "SET16(c->eax, _old);", 4: "c->eax = _old;"}[sz]
++            return [f"{{ uint32_t _acc = {acc}, _old = {self._read_dst(insn, d)}, _nv = {self.src(insn, s)}; "
++                    f"flags_sub(c, _acc, _old, {sz}); if (_old == _acc) {{ {self.dst_write(insn, d, '_nv')} }} else {{ {acc_wr} }} }}"]
+         if m.startswith("set") and m not in ("setssbsy",):   # setcc r/m8
+             cond = self._cond("j" + m[3:])
+             if cond is not None:
+                 return [self.dst_write(insn, ops[0], f"(({cond}) ? 1 : 0)")]
+         if m == "pushfd": return ["push32(c, eflags_pack(c));"]
+         if m == "popfd":  return ["eflags_unpack(c, pop32(c));"]
+-        if m == "pushf":  return ["push32(c, eflags_pack(c) & 0xFFFFu);"]
+-        if m == "popf":   return ["eflags_unpack(c, pop32(c) & 0xFFFFu);"]
++        if m == "pushf":  return ["push16(c, (uint16_t)eflags_pack(c));"]
++        if m == "popf":   return ["eflags_unpack(c, pop16(c));"]
+         if m in ("cbw",):  return ["SET16(c->eax, (uint16_t)(int16_t)(int8_t)R8L(c->eax));"]
+         if m in ("cwd",):  return ["SET16(c->edx, (R16(c->eax) & 0x8000u) ? 0xFFFFu : 0u);"]
+-        if m in ("wait","fwait","nop","int3","cld","fnop","hint_nop"): return [f"/* {m} */"]
+-        if m == "std": return ["/* std (DF=1 unsupported; string ops assume forward) */"]
++        if m in ("wait","fwait","nop","int3","fnop","hint_nop"): return [f"/* {m} */"]
++        if m == "cld": return ["c->df = 0u;"]
++        if m == "std": return ["c->df = 1u;"]
+         if m == "enter":
+             n = ops[0].imm if ops else 0
+             return [f"push32(c, c->ebp); c->ebp = c->esp; c->esp -= {n};"]
+@@ -654,16 +729,17 @@ class Lifter:
+             esz = {"b":1,"w":2,"d":4}[base[-1]]
+             wfn = {1:"wr8",2:"wr16",4:"wr32"}[esz]; rfn = {1:"rd8",2:"rd16",4:"rd32"}[esz]
+             areg = {1:"R8L(c->eax)",2:"R16(c->eax)",4:"c->eax"}[esz]
+-            if base.startswith("stos"): body = f"{wfn}(c->edi, {areg}); c->edi += {esz};"
+-            elif base.startswith("movs"): body = f"{wfn}(c->edi, {rfn}(c->esi)); c->esi += {esz}; c->edi += {esz};"
+-            elif base.startswith("lods"): body = f"{('SET8L(c->eax,'+rfn+'(c->esi))') if esz==1 else (('SET16(c->eax,'+rfn+'(c->esi))') if esz==2 else 'c->eax = '+rfn+'(c->esi)')}; c->esi += {esz};"
++            step = f"(c->df ? (uint32_t)(-{esz}) : {esz}u)"
++            if base.startswith("stos"): body = f"{wfn}(c->edi, {areg}); c->edi += {step};"
++            elif base.startswith("movs"): body = f"{wfn}(c->edi, {rfn}(c->esi)); c->esi += {step}; c->edi += {step};"
++            elif base.startswith("lods"): body = f"{('SET8L(c->eax,'+rfn+'(c->esi))') if esz==1 else (('SET16(c->eax,'+rfn+'(c->esi))') if esz==2 else 'c->eax = '+rfn+'(c->esi)')}; c->esi += {step};"
+             elif base.startswith("scas"):
+-                cmp = f"flags_sub(c, {areg}, {rfn}(c->edi), {esz}); c->edi += {esz};"
++                cmp = f"flags_sub(c, {areg}, {rfn}(c->edi), {esz}); c->edi += {step};"
+                 if rep in ("repe","repz"):  return [f"while (c->ecx) {{ c->ecx--; {cmp} if (!c->zf) break; }}"]
+                 if rep in ("repne","repnz"):return [f"while (c->ecx) {{ c->ecx--; {cmp} if (c->zf) break; }}"]
+                 return [cmp]
+             elif base.startswith("cmps"):
+-                cmp = f"flags_sub(c, {rfn}(c->esi), {rfn}(c->edi), {esz}); c->esi += {esz}; c->edi += {esz};"
++                cmp = f"flags_sub(c, {rfn}(c->esi), {rfn}(c->edi), {esz}); c->esi += {step}; c->edi += {step};"
+                 if rep in ("repe","repz"):  return [f"while (c->ecx) {{ c->ecx--; {cmp} if (!c->zf) break; }}"]
+                 if rep in ("repne","repnz"):return [f"while (c->ecx) {{ c->ecx--; {cmp} if (c->zf) break; }}"]
+                 return [cmp]
+@@ -672,11 +748,17 @@ class Lifter:
+             if rep: return [f"while (c->ecx) {{ {body} c->ecx--; }}"]
+             return [body]
+ 
+-        # stack
++        # stack (handle 16-bit and 32-bit operand sizes cleanly)
+         if m == "push":
+-            return [f"push32(c, {self.src(insn, ops[0])});"]
++            op0 = ops[0]
++            if op0.size == 2 and not (op0.type == X86_OP_REG and self.md.reg_name(op0.reg) in SEG):
++                return [f"push16(c, (uint16_t)({self.src(insn, op0)}));"]
++            return [f"push32(c, {self.src(insn, op0)});"]
+         if m == "pop":
+             d = ops[0]
++            if d.size == 2 and not (d.type == X86_OP_REG and self.md.reg_name(d.reg) in SEG):
++                if d.type == X86_OP_REG: return [reg_write(self.md.reg_name(d.reg), "pop16(c)")]
++                return [self.wr(insn, d, "pop16(c)")]
+             if d.type == X86_OP_REG: return [reg_write(self.md.reg_name(d.reg), "pop32(c)")]
+             return [self.wr(insn, d, "pop32(c)")]
+ 
+@@ -804,6 +886,8 @@ class Lifter:
+         # fldenv/fnstenv/fsave/frstor move the whole FPU environment.
+         if m in ("fbld", "fbstp"):
+             return [_todo(insn.address, f"x87 packed BCD: {m} {insn.op_str}")]
++        if m in ("fldenv", "fnstenv", "fstenv", "fnsave", "fsave", "frstor"):
++            return [f"/* {m} ignored (no FP exception env modelled) */"]
+         if memop is not None and memop.size in (28, 94, 108):
+             return [_todo(insn.address, f"x87 m{memop.size * 8}: {m} {insn.op_str}")]
+ 
+@@ -830,20 +914,35 @@ class Lifter:
+             return ["fpush(c, 0.301029995663981195213738894724493027);"]
+         if m in ("fldln2",):
+             return ["fpush(c, 0.693147180559945309417232121458176568);"]
+-        if m in ("fst", "fstp"):
+-            pop = "; fpop(c);" if m == "fstp" else ";"
++        if m in ("fst", "fstp", "fstpnce"):
++            pop = "; fpop(c);" if m in ("fstp", "fstpnce") else ";"
+             if memop:
+                 sz = memop.size; a = self.addr_expr(insn, memop)
+                 st = "wrf32" if sz == 4 else ("wrf80" if sz == 10 else "wrf64")
+                 return [f"{st}({a}, *fst(c, 0)){pop}"]
+             return [f"*fst(c, {self._st_idx(ops[0])}) = *fst(c, 0){pop}"]
+-        if m in ("fist", "fistp"):
+-            pop = "; fpop(c);" if m == "fistp" else ";"
++        if m in ("fist", "fistp", "fisttp"):
++            pop = "; fpop(c);" if m in ("fistp", "fisttp") else ";"
+             sz = memop.size; a = self.addr_expr(insn, memop)
+-            st = {2: "wri16", 4: "wri32", 8: "wri64"}[sz]
++            if m == "fisttp":
++                st = {2: "wri16_trunc", 4: "wri32_trunc", 8: "wri64_trunc"}[sz]
++            else:
++                st = {2: "wri16", 4: "wri32", 8: "wri64"}[sz]
+             return [f"{st}({a}, *fst(c, 0)){pop}"]
+-        if m in ("fprem", "fprem1"):
++        if m == "fprem":
+             return ["*fst(c, 0) = fprem_op(c, *fst(c, 0), *fst(c, 1));"]
++        if m == "fprem1":
++            return ["*fst(c, 0) = fprem1_op(c, *fst(c, 0), *fst(c, 1));"]
++        if m == "fxam":
++            return ["fxam_op(c);"]
++        if m == "fdecstp":
++            return ["c->fpu_top = (c->fpu_top - 1) & 7;"]
++        if m == "fincstp":
++            return ["c->fpu_top = (c->fpu_top + 1) & 7;"]
++        if m == "ffree":
++            return ["/* ffree */"]
++        if m == "ffreep":
++            return ["fpop(c);"]
+         if m.startswith("fcmov"):
+             # Conditional move between x87 registers, on the integer flags the
+             # preceding fucomi or test left behind. Same conditions as cmovcc,
+@@ -976,18 +1075,149 @@ class Lifter:
+             out = [f"fcompare_eflags(c, *fst(c, 0), {src});"]
+             if m != "fcomi" and m != "fucomi": out.append("fpop(c);")
+             return out
+-        if m == "fnstsw":
++        if m in ("fnstsw", "fstsw"):
+             if ops and ops[0].type == X86_OP_REG:   # ax
+                 return ["SET16(c->eax, (uint16_t)c->fpu_sw);"]
+             return [self.wr(insn, ops[0], "(uint16_t)c->fpu_sw")]
+-        if m == "fnstcw":
+-            return [self.wr(insn, ops[0], "0x027Fu")]   # default control word
+-        if m in ("fldcw", "fwait", "wait", "fnclex", "fclex", "fninit"):
++        if m in ("fnstcw", "fstcw"):
++            return [self.wr(insn, ops[0], "(c->fpu_cw ? c->fpu_cw : 0x027Fu)")]
++        if m == "fldcw":
++            return [f"c->fpu_cw = (uint16_t)({self.rd(insn, ops[0])});"]
++        if m in ("fwait", "wait", "fnclex", "fclex", "fninit", "finit"):
++            if m in ("fninit", "finit"):
++                return ["c->fpu_top = 0; c->fpu_sw = 0; c->fpu_cw = 0x037Fu;"]
+             return [f"/* {m} ignored */"]
+-        if m in ("fldenv", "fnstenv"):
++        if m in ("fldenv", "fnstenv", "fstenv"):
+             return [f"/* {m} ignored (no FP exceptions modelled) */"]
+         return [_todo(insn.address, f"fpu {m} {insn.op_str}")]
+ 
++    # ---- MMX ----
++    def _is_mm(self, op):
++        if op.type != X86_OP_REG:
++            return False
++        name = self.md.reg_name(op.reg)
++        return name.startswith("mm") and len(name) == 3 and name[2].isdigit()
++
++    def _mi(self, op):
++        name = self.md.reg_name(op.reg)
++        return int(name[2])
++
++    def _mm_u64(self, insn, op):
++        if self._is_mm(op):
++            return f"c->mm[{self._mi(op)}].u64"
++        return f"rd64({self.addr_expr(insn, op)})"
++
++    def mmx(self, insn):
++        m = insn.mnemonic
++        ops = insn.operands
++        d = ops[0]
++        s = ops[1] if len(ops) > 1 else None
++        if m == "movq" or m == "movntq":
++            if self._is_mm(d):
++                return [f"c->mm[{self._mi(d)}].u64 = {self._mm_u64(insn, s)};"]
++            return [f"wr64({self.addr_expr(insn, d)}, c->mm[{self._mi(s)}].u64);"]
++        if m == "movd":
++            if self._is_mm(d):
++                return [f"c->mm[{self._mi(d)}].u64 = (uint32_t)({self.src(insn, s)});"]
++            return [self.dst_write(insn, d, f"c->mm[{self._mi(s)}].u32[0]")]
++        if m in ("pxor", "pand", "por", "pandn"):
++            di = self._mi(d)
++            sv = self._mm_u64(insn, s)
++            if m == "pandn":
++                return [f"c->mm[{di}].u64 = ~c->mm[{di}].u64 & ({sv});"]
++            op = {"pxor": "^", "pand": "&", "por": "|"}[m]
++            return [f"c->mm[{di}].u64 {op}= ({sv});"]
++        if m in SSE_PINT:
++            op, bits, n = SSE_PINT[m]
++            di = self._mi(d)
++            mn = 64 // bits
++            sets = " ".join(
++                f"c->mm[{di}].u{bits}[{i}] = (uint{bits}_t)(_d.u{bits}[{i}] {op} _s.u{bits}[{i}]);"
++                for i in range(mn))
++            return [f"{{ MMX _s; _s.u64 = {self._mm_u64(insn, s)}; MMX _d = c->mm[{di}]; {sets} }}"]
++        if m in SSE_PSAT:
++            op, bits, helper = SSE_PSAT[m]
++            lane = "i" if "_i" in helper else "u"
++            di, mn = self._mi(d), 64 // bits
++            sets = " ".join(
++                f"c->mm[{di}].{lane}{bits}[{i}] = {helper}((int32_t)_d.{lane}{bits}[{i}] {op} (int32_t)_s.{lane}{bits}[{i}]);"
++                for i in range(mn))
++            return [f"{{ MMX _s; _s.u64 = {self._mm_u64(insn, s)}; MMX _d = c->mm[{di}]; {sets} }}"]
++        if m in SSE_PCMP:
++            op, bits, sgn = SSE_PCMP[m]
++            di, mn = self._mi(d), 64 // bits
++            ones = "0x%Xu" % ((1 << bits) - 1)
++            sets = " ".join(
++                f"c->mm[{di}].u{bits}[{i}] = (_d.{sgn}{bits}[{i}] {op} _s.{sgn}{bits}[{i}]) ? (uint{bits}_t){ones} : 0u;"
++                for i in range(mn))
++            return [f"{{ MMX _s; _s.u64 = {self._mm_u64(insn, s)}; MMX _d = c->mm[{di}]; {sets} }}"]
++        if m in SSE_SHIFT:
++            op, bits, arith = SSE_SHIFT[m]
++            di, mn = self._mi(d), 64 // bits
++            cnt = f"unsigned _n = {s.imm & 0xFF}u;" if s.type == X86_OP_IMM else (
++                f"uint64_t _sc = {self._mm_u64(insn, s)}; unsigned _n = _sc > 255u ? 255u : (unsigned)_sc;")
++            if arith:
++                body = f"for (int _i = 0; _i < {mn}; _i++) c->mm[{di}].i{bits}[_i] >>= (_n > {bits-1}u ? {bits-1}u : _n);"
++            else:
++                body = f"for (int _i = 0; _i < {mn}; _i++) c->mm[{di}].u{bits}[_i] = _n > {bits-1}u ? 0 : (uint{bits}_t)(c->mm[{di}].u{bits}[_i] {op} _n);"
++            return [f"{{ {cnt} {body} }}"]
++        if m in SSE_PUNPCK and m not in ("punpcklqdq", "punpckhqdq"):
++            bits, hi = SSE_PUNPCK[m]
++            mn = 64 // bits
++            base = mn // 2 if hi else 0
++            di = self._mi(d)
++            sets = " ".join(
++                f"_t.u{bits}[{2*i}] = _d.u{bits}[{base+i}]; _t.u{bits}[{2*i+1}] = _s.u{bits}[{base+i}];"
++                for i in range(mn // 2))
++            return [f"{{ MMX _s; _s.u64 = {self._mm_u64(insn, s)}; MMX _d = c->mm[{di}], _t; {sets} c->mm[{di}] = _t; }}"]
++        if m in SSE_PACK:
++            bits, helper, sgn = SSE_PACK[m]
++            half, out = 64 // bits, bits // 2
++            di = self._mi(d)
++            lane = "u" if "_u" in helper else "i"
++            sets = " ".join(
++                f"c->mm[{di}].{lane}{out}[{j + (half if src == '_s' else 0)}] = {helper}((int32_t){src}.{sgn}{bits}[{j}]);"
++                for src in ("_d", "_s") for j in range(half))
++            return [f"{{ MMX _s; _s.u64 = {self._mm_u64(insn, s)}; MMX _d = c->mm[{di}]; {sets} }}"]
++        if m == "pshufw":
++            imm = ops[2].imm if len(ops) > 2 else 0
++            di = self._mi(d)
++            sets = " ".join(f"c->mm[{di}].u16[{i}] = _s.u16[{(imm >> (2*i)) & 3}];" for i in range(4))
++            return [f"{{ MMX _s; _s.u64 = {self._mm_u64(insn, s)}; {sets} }}"]
++        if m == "pmullw":
++            di = self._mi(d)
++            sets = " ".join(f"c->mm[{di}].u16[{i}] = (uint16_t)((int32_t)_d.i16[{i}] * (int32_t)_s.i16[{i}]);" for i in range(4))
++            return [f"{{ MMX _s; _s.u64 = {self._mm_u64(insn, s)}; MMX _d = c->mm[{di}]; {sets} }}"]
++        if m in ("pmulhw", "pmulhuw"):
++            di = self._mi(d)
++            t = "uint32_t" if m == "pmulhuw" else "int32_t"
++            f = "u16" if m == "pmulhuw" else "i16"
++            sets = " ".join(f"c->mm[{di}].u16[{i}] = (uint16_t)((({t})_d.{f}[{i}] * ({t})_s.{f}[{i}]) >> 16);" for i in range(4))
++            return [f"{{ MMX _s; _s.u64 = {self._mm_u64(insn, s)}; MMX _d = c->mm[{di}]; {sets} }}"]
++        if m == "pmaddwd":
++            di = self._mi(d)
++            sets = " ".join(
++                f"c->mm[{di}].i32[{i}] = (int32_t)_d.i16[{2*i}]*(int32_t)_s.i16[{2*i}] + (int32_t)_d.i16[{2*i+1}]*(int32_t)_s.i16[{2*i+1}];"
++                for i in range(2))
++            return [f"{{ MMX _s; _s.u64 = {self._mm_u64(insn, s)}; MMX _d = c->mm[{di}]; {sets} }}"]
++        if m in ("pmaxsw", "pminsw", "pmaxub", "pminub"):
++            di = self._mi(d)
++            is_u8 = m.endswith("ub")
++            f, n = ("u8", 8) if is_u8 else ("i16", 4)
++            cmpop = ">" if "max" in m else "<"
++            sets = " ".join(f"c->mm[{di}].{f}[{i}] = (_d.{f}[{i}] {cmpop} _s.{f}[{i}]) ? _d.{f}[{i}] : _s.{f}[{i}];" for i in range(n))
++            return [f"{{ MMX _s; _s.u64 = {self._mm_u64(insn, s)}; MMX _d = c->mm[{di}]; {sets} }}"]
++        if m == "pmovmskb":
++            bits = " | ".join(f"(uint32_t)((_s.u8[{i}] >> 7) & 1u) << {i}" for i in range(8))
++            return [f"{{ MMX _s = c->mm[{self._mi(s)}]; {self.dst_write(insn, d, bits)} }}"]
++        if m == "pextrw":
++            idx = ops[2].imm & 3 if len(ops) > 2 else 0
++            return [self.dst_write(insn, d, f"c->mm[{self._mi(s)}].u16[{idx}]")]
++        if m == "pinsrw":
++            idx = ops[2].imm & 3 if len(ops) > 2 else 0
++            return [f"c->mm[{self._mi(d)}].u16[{idx}] = (uint16_t)({self.src(insn, s)});"]
++        return [_todo(insn.address, f"mmx {m} {insn.op_str}")]
++
+     # ---- SSE ----
+     def _is_xmm(self, op):
+         return op.type == X86_OP_REG and self.md.reg_name(op.reg).startswith("xmm")
+@@ -1239,7 +1469,7 @@ class Lifter:
+         # register-to-register encodings are movhlps and movlhps, which are
+         # different instructions and not these.
+         if m in ("movlps", "movlpd", "movhps", "movhpd"):
+-            lane = 1 if m[4] == "h" else 0
++            lane = 1 if m[3] == "h" else 0
+             if self._is_xmm(d):
+                 return [f"c->xmm[{self._xi(d)}].u64[{lane}] ="
+                         f" rd64({self.addr_expr(insn, s)});"]
+@@ -1527,6 +1757,110 @@ class Lifter:
+                     f" c->xmm[{n}].f32[1] = (float)_s.f64[1];"
+                     f" c->xmm[{n}].i32[2] = 0; c->xmm[{n}].i32[3] = 0; }}"]
+ 
++        # ---- Additional UE3/PhysX/APEX SSE1/SSE2/SSE3 ops ----
++        if m == "rsqrtss":
++            return [f"{self._ss(insn, d)} = 1.0f / sqrtf({self._ss(insn, s)});"]
++        if m == "rcpss":
++            return [f"{self._ss(insn, d)} = 1.0f / ({self._ss(insn, s)});"]
++        if m == "rsqrtps":
++            xd = self._xi(d)
++            sets = " ".join(f"c->xmm[{xd}].f32[{i}] = 1.0f / sqrtf(_s.f32[{i}]);" for i in range(4))
++            return [f"{{ XMM _s = {self._xm(insn, s)}; {sets} }}"]
++        if m == "rcpps":
++            xd = self._xi(d)
++            sets = " ".join(f"c->xmm[{xd}].f32[{i}] = 1.0f / _s.f32[{i}];" for i in range(4))
++            return [f"{{ XMM _s = {self._xm(insn, s)}; {sets} }}"]
++        if m == "movhlps":
++            return [f"c->xmm[{self._xi(d)}].u64[0] = c->xmm[{self._xi(s)}].u64[1];"]
++        if m == "movlhps":
++            return [f"c->xmm[{self._xi(d)}].u64[1] = c->xmm[{self._xi(s)}].u64[0];"]
++        if m == "movdq2q":
++            return [f"c->mm[{self._mi(d)}].u64 = c->xmm[{self._xi(s)}].u64[0];"]
++        if m == "movq2dq":
++            xd = self._xi(d)
++            return [f"c->xmm[{xd}].u64[0] = c->mm[{self._mi(s)}].u64; c->xmm[{xd}].u64[1] = 0;"]
++        if m == "cvtpi2ps":
++            xd = self._xi(d)
++            return [f"{{ MMX _m; _m.u64 = {self._mm_u64(insn, s)}; c->xmm[{xd}].f32[0] = (float)_m.i32[0]; c->xmm[{xd}].f32[1] = (float)_m.i32[1]; }}"]
++        if m == "cvtpi2pd":
++            xd = self._xi(d)
++            return [f"{{ MMX _m; _m.u64 = {self._mm_u64(insn, s)}; c->xmm[{xd}].f64[0] = (double)_m.i32[0]; c->xmm[{xd}].f64[1] = (double)_m.i32[1]; }}"]
++        if m in ("cvtps2pi", "cvttps2pi"):
++            di = self._mi(d)
++            fn = "sse_cvtt_i32(_s.f32[%d])" if m == "cvttps2pi" else "sse_cvtt_i32(nearbyintf(_s.f32[%d]))"
++            if self._is_xmm(s):
++                xs = self._xi(s)
++                return [f"{{ XMM _s = c->xmm[{xs}]; c->mm[{di}].i32[0] = {fn % 0}; c->mm[{di}].i32[1] = {fn % 1}; }}"]
++            return [f"{{ uint32_t _p = {self.addr_expr(insn, s)}; XMM _s; _s.f32[0] = rdss(_p); _s.f32[1] = rdss(_p + 4u); c->mm[{di}].i32[0] = {fn % 0}; c->mm[{di}].i32[1] = {fn % 1}; }}"]
++        if m in ("cvtpd2pi", "cvttpd2pi"):
++            di = self._mi(d)
++            fn = "sse_cvtt_i32(_s.f64[%d])" if m == "cvttpd2pi" else "sse_cvtt_i32(nearbyint(_s.f64[%d]))"
++            return [f"{{ XMM _s = {self._xm(insn, s)}; c->mm[{di}].i32[0] = {fn % 0}; c->mm[{di}].i32[1] = {fn % 1}; }}"]
++        if m in ("cvtpd2dq", "cvttpd2dq"):
++            xd = self._xi(d)
++            fn = "sse_cvtt_i32(_s.f64[%d])" if m == "cvttpd2dq" else "sse_cvtt_i32(nearbyint(_s.f64[%d]))"
++            return [f"{{ XMM _s = {self._xm(insn, s)}; c->xmm[{xd}].i32[0] = {fn % 0}; c->xmm[{xd}].i32[1] = {fn % 1}; c->xmm[{xd}].u64[1] = 0; }}"]
++        if m in ("pmaxsw", "pminsw", "pmaxub", "pminub"):
++            xd = self._xi(d)
++            is_u8 = m.endswith("ub")
++            f, n = ("u8", 16) if is_u8 else ("i16", 8)
++            cmpop = ">" if "max" in m else "<"
++            sets = " ".join(f"c->xmm[{xd}].{f}[{i}] = (_d.{f}[{i}] {cmpop} _s.{f}[{i}]) ? _d.{f}[{i}] : _s.{f}[{i}];" for i in range(n))
++            return [f"{{ XMM _s = {self._xm(insn, s)}; XMM _d = c->xmm[{xd}]; {sets} }}"]
++        if m in ("pavgb", "pavgw"):
++            xd = self._xi(d)
++            bits, n = (8, 16) if m == "pavgb" else (16, 8)
++            sets = " ".join(f"c->xmm[{xd}].u{bits}[{i}] = (uint{bits}_t)(((uint32_t)_d.u{bits}[{i}] + (uint32_t)_s.u{bits}[{i}] + 1u) >> 1);" for i in range(n))
++            return [f"{{ XMM _s = {self._xm(insn, s)}; XMM _d = c->xmm[{xd}]; {sets} }}"]
++        if m in ("pmulhw", "pmulhuw"):
++            xd = self._xi(d)
++            t, f = ("uint32_t", "u16") if m == "pmulhuw" else ("int32_t", "i16")
++            sets = " ".join(f"c->xmm[{xd}].u16[{i}] = (uint16_t)((({t})_d.{f}[{i}] * ({t})_s.{f}[{i}]) >> 16);" for i in range(8))
++            return [f"{{ XMM _s = {self._xm(insn, s)}; XMM _d = c->xmm[{xd}]; {sets} }}"]
++        if m == "pmuludq":
++            xd = self._xi(d)
++            return [f"{{ XMM _s = {self._xm(insn, s)}; XMM _d = c->xmm[{xd}]; "
++                    f"c->xmm[{xd}].u64[0] = (uint64_t)_d.u32[0] * (uint64_t)_s.u32[0]; "
++                    f"c->xmm[{xd}].u64[1] = (uint64_t)_d.u32[2] * (uint64_t)_s.u32[2]; }}"]
++        if m == "psadbw":
++            xd = self._xi(d)
++            return [f"{{ XMM _s = {self._xm(insn, s)}; XMM _d = c->xmm[{xd}]; uint32_t _a = 0, _b = 0; "
++                    f"for (int _i = 0; _i < 8; _i++) {{ int _t = (int)_d.u8[_i] - (int)_s.u8[_i]; _a += (uint32_t)(_t < 0 ? -_t : _t); }} "
++                    f"for (int _i = 8; _i < 16; _i++) {{ int _t = (int)_d.u8[_i] - (int)_s.u8[_i]; _b += (uint32_t)(_t < 0 ? -_t : _t); }} "
++                    f"c->xmm[{xd}].u64[0] = _a; c->xmm[{xd}].u64[1] = _b; }}"]
++        if m == "movsldup":
++            xd = self._xi(d)
++            return [f"{{ XMM _s = {self._xm(insn, s)}; c->xmm[{xd}].u32[0]=_s.u32[0]; c->xmm[{xd}].u32[1]=_s.u32[0]; c->xmm[{xd}].u32[2]=_s.u32[2]; c->xmm[{xd}].u32[3]=_s.u32[2]; }}"]
++        if m == "movshdup":
++            xd = self._xi(d)
++            return [f"{{ XMM _s = {self._xm(insn, s)}; c->xmm[{xd}].u32[0]=_s.u32[1]; c->xmm[{xd}].u32[1]=_s.u32[1]; c->xmm[{xd}].u32[2]=_s.u32[3]; c->xmm[{xd}].u32[3]=_s.u32[3]; }}"]
++        if m == "movddup":
++            xd = self._xi(d)
++            if self._is_xmm(s):
++                xs = self._xi(s)
++                return [f"{{ uint64_t _v = c->xmm[{xs}].u64[0]; c->xmm[{xd}].u64[0]=_v; c->xmm[{xd}].u64[1]=_v; }}"]
++            return [f"{{ uint64_t _v = rd64({self.addr_expr(insn, s)}); c->xmm[{xd}].u64[0]=_v; c->xmm[{xd}].u64[1]=_v; }}"]
++        if m == "addsubps":
++            xd = self._xi(d)
++            return [f"{{ XMM _s = {self._xm(insn, s)}; XMM _d = c->xmm[{xd}]; "
++                    f"c->xmm[{xd}].f32[0]=_d.f32[0]-_s.f32[0]; c->xmm[{xd}].f32[1]=_d.f32[1]+_s.f32[1]; "
++                    f"c->xmm[{xd}].f32[2]=_d.f32[2]-_s.f32[2]; c->xmm[{xd}].f32[3]=_d.f32[3]+_s.f32[3]; }}"]
++        if m == "addsubpd":
++            xd = self._xi(d)
++            return [f"{{ XMM _s = {self._xm(insn, s)}; XMM _d = c->xmm[{xd}]; "
++                    f"c->xmm[{xd}].f64[0]=_d.f64[0]-_s.f64[0]; c->xmm[{xd}].f64[1]=_d.f64[1]+_s.f64[1]; }}"]
++        if m in ("haddps", "hsubps"):
++            xd = self._xi(d)
++            op = "+" if m == "haddps" else "-"
++            return [f"{{ XMM _s = {self._xm(insn, s)}; XMM _d = c->xmm[{xd}]; "
++                    f"c->xmm[{xd}].f32[0]=_d.f32[0]{op}_d.f32[1]; c->xmm[{xd}].f32[1]=_d.f32[2]{op}_d.f32[3]; "
++                    f"c->xmm[{xd}].f32[2]=_s.f32[0]{op}_s.f32[1]; c->xmm[{xd}].f32[3]=_s.f32[2]{op}_s.f32[3]; }}"]
++        if m in ("haddpd", "hsubpd"):
++            xd = self._xi(d)
++            op = "+" if m == "haddpd" else "-"
++            return [f"{{ XMM _s = {self._xm(insn, s)}; XMM _d = c->xmm[{xd}]; "
++                    f"c->xmm[{xd}].f64[0]=_d.f64[0]{op}_d.f64[1]; c->xmm[{xd}].f64[1]=_s.f64[0]{op}_s.f64[1]; }}"]
++
+         return [_todo(insn.address, f"sse {m} {insn.op_str}")]
+ 
+     def _read_dst(self, insn, op):

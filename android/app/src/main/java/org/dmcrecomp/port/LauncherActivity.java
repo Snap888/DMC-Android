@@ -1,0 +1,804 @@
+package org.dmcrecomp.port;
+
+import android.Manifest;
+import android.app.Activity;
+import android.app.ActivityManager;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.ActivityInfo;
+import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
+import android.graphics.Color;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
+import android.provider.DocumentsContract;
+import android.provider.Settings;
+import android.util.DisplayMetrics;
+import android.view.KeyEvent;
+import android.view.MotionEvent;
+import android.view.SurfaceHolder;
+import android.view.SurfaceView;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.Window;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
+import android.view.WindowManager;
+import android.widget.AdapterView;
+import android.widget.ArrayAdapter;
+import android.widget.Button;
+import android.widget.CheckBox;
+import android.widget.ImageView;
+import android.widget.ProgressBar;
+import android.widget.Spinner;
+import android.widget.TextView;
+
+import java.io.IOException;
+import java.util.Calendar;
+import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+/**
+ * Launcher + Game Activity for DmC: Devil May Cry (arm64-v8a static recomp).
+ * The launcher UI is portrait (game logo read at runtime from the user's own .exe,
+ * "Made by Sinn" credit + watermark); pressing START rotates to sensorLandscape and
+ * waits for the landscape layout before the engine boots, and gameplay stays landscape.
+ * Also handles immersive shortEdges fullscreen, BYOD folder selection with 16-binary
+ * SHA-256 verification, 6-DLC badges, mobile DevilEngine.ini generation, Splash DIB
+ * presentation, and XInput gamepad bridging.
+ */
+public class LauncherActivity extends Activity
+        implements SurfaceHolder.Callback,
+                   NativeEngineBridge.EngineCallbacks,
+                   GamepadInputMapper.OnPhysicalStateListener {
+
+    private static final String PREFS_NAME     = "dmc_recomp_launcher";
+    private static final String KEY_GAME_DIR   = "game_dir";
+    private static final String KEY_PRESET     = "graphics_preset";
+    private static final String KEY_FPS_IDX    = "fps_idx";
+    private static final String KEY_SKIP_MOVIE = "skip_movies";
+    private static final String KEY_TOGGLE_ST  = "toggle_stances";
+
+    private static final int REQ_PICK_GAME_DIR    = 2001;
+    private static final int REQ_STORAGE_PERM     = 2002;
+    private static final int REQ_MANAGE_ALL_FILES = 2003;
+
+    private static final int[] FPS_CAP_VALUES = new int[] { 60, 30, 0 };
+
+    private final NativeEngineBridge engineBridge = new NativeEngineBridge();
+    private final GamepadInputMapper gamepadMapper = new GamepadInputMapper();
+    private final ExecutorService ioExecutor = Executors.newSingleThreadExecutor();
+
+    private SurfaceView vulkanSurfaceView;
+    private SplashSurfaceView splashSurfaceView;
+    private View launcherContainer;
+    private TouchGamepadOverlayView touchGamepadOverlay;
+    private TextView txtFpsCounter;
+
+    private final Handler fpsHandler = new Handler(Looper.getMainLooper());
+    private long lastFpsSampleMs = 0L;
+    private long lastFpsPresents = 0L;
+    private boolean fpsPolling = false;
+    private final Runnable fpsPollRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!fpsPolling || !gameplayActive) {
+                return;
+            }
+            long nowMs = SystemClock.elapsedRealtime();
+            long nowPresents = NativeEngineBridge.nativeGetPresentCount();
+            if (lastFpsSampleMs > 0L && nowMs > lastFpsSampleMs) {
+                long dtMs = nowMs - lastFpsSampleMs;
+                long df = Math.max(0L, nowPresents - lastFpsPresents);
+                double fps = (df * 1000.0) / (double) dtMs;
+                int fpsRounded = (int) Math.round(fps);
+                String text = (fps >= 0.5)
+                        ? String.format(Locale.US, "%d FPS · %.1f ms", fpsRounded, 1000.0 / fps)
+                        : "0 FPS";
+                txtFpsCounter.setText(text);
+                if (fps >= 50.0) {
+                    txtFpsCounter.setTextColor(Color.parseColor("#4ADE80"));
+                } else if (fps >= 30.0) {
+                    txtFpsCounter.setTextColor(Color.parseColor("#FACC15"));
+                } else {
+                    txtFpsCounter.setTextColor(Color.parseColor("#F87171"));
+                }
+            }
+            lastFpsSampleMs = nowMs;
+            lastFpsPresents = nowPresents;
+            fpsHandler.postDelayed(this, 500L);
+        }
+    };
+
+    private View storageBanner;
+    private Button btnGrantStorage;
+    private Button btnSelectGameDir;
+    private Button btnStart;
+    private ProgressBar launchProgress;
+    private TextView txtGameDirStatus;
+    private TextView txtEngineStatus;
+    private TextView txtViewportInfo;
+    private Spinner spnGraphicsPreset;
+    private Spinner spnFpsCap;
+    private CheckBox chkSkipMovies;
+    private CheckBox chkToggleStances;
+    private TextView[] dlcBadges;
+    private ImageView imgGameLogo;
+    private ImageView imgLogoWatermark;
+    private TextView txtDeviceInfo;
+    private TextView txtGamepadStatus;
+    private String logoLoadedForDir;
+    private Runnable pendingLandscapeLaunch;
+
+    private String selectedGameDir;
+    private boolean gameDirValid;
+    private boolean launchBusy;
+    private boolean gameplayActive;
+
+    private int panelWidth    = 1280;
+    private int panelHeight   = 720;
+    private int surfaceWidth  = 1280;
+    private int surfaceHeight = 720;
+    private boolean surfaceReady = false;
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
+        requestWindowFeature(Window.FEATURE_NO_TITLE);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+
+        NativeEngineBridge.nativeSetRuntimePaths(getApplicationInfo().nativeLibraryDir);
+
+        setContentView(R.layout.activity_launcher);
+        applyImmersiveFullscreen();
+
+        engineBridge.setCallbacks(this);
+        gamepadMapper.setListener(this);
+
+        initViews();
+        initLandscapeMetrics();
+        initBrandingAndDeviceInfo();
+        restoreSavedPreferences();
+        updateStoragePermissionBanner();
+        gamepadMapper.detectConnectedGamepads();
+        updateGamepadStatusLabel();
+        refreshStartButtonState();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        applyImmersiveFullscreen();
+        updateStoragePermissionBanner();
+        gamepadMapper.detectConnectedGamepads();
+        updateGamepadStatusLabel();
+        if (gameplayActive) {
+            startFpsOverlay();
+        }
+    }
+
+    @Override
+    protected void onPause() {
+        stopFpsOverlay(false);
+        super.onPause();
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) {
+            applyImmersiveFullscreen();
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        stopFpsOverlay(true);
+        NativeEngineBridge.nativeShutdown();
+        ioExecutor.shutdownNow();
+        super.onDestroy();
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        if (gamepadMapper.onKeyEvent(event)) {
+            return true;
+        }
+        return super.dispatchKeyEvent(event);
+    }
+
+    @Override
+    public boolean dispatchGenericMotionEvent(MotionEvent event) {
+        if (gamepadMapper.onGenericMotionEvent(event)) {
+            return true;
+        }
+        return super.dispatchGenericMotionEvent(event);
+    }
+
+    @SuppressWarnings("deprecation")
+    private void applyImmersiveFullscreen() {
+        Window window = getWindow();
+        if (window == null) return;
+
+        WindowManager.LayoutParams lp = window.getAttributes();
+        lp.layoutInDisplayCutoutMode =
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+        window.setAttributes(lp);
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.setDecorFitsSystemWindows(false);
+            WindowInsetsController controller = window.getInsetsController();
+            if (controller != null) {
+                controller.hide(WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars());
+                controller.setSystemBarsBehavior(
+                        WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+            }
+        } else {
+            window.getDecorView().setSystemUiVisibility(
+                    View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                            | View.SYSTEM_UI_FLAG_FULLSCREEN
+                            | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                            | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                            | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                            | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
+        }
+    }
+
+    private void initViews() {
+        vulkanSurfaceView   = findViewById(R.id.vulkanSurfaceView);
+        splashSurfaceView   = findViewById(R.id.splashSurfaceView);
+        launcherContainer   = findViewById(R.id.launcherContainer);
+        touchGamepadOverlay = findViewById(R.id.touchGamepadOverlay);
+        txtFpsCounter       = findViewById(R.id.txtFpsCounter);
+
+        storageBanner       = findViewById(R.id.storageBanner);
+        btnGrantStorage     = findViewById(R.id.btnGrantStorage);
+        btnSelectGameDir    = findViewById(R.id.btnSelectGameDir);
+        btnStart            = findViewById(R.id.btnStart);
+        launchProgress      = findViewById(R.id.launchProgress);
+        txtGameDirStatus    = findViewById(R.id.txtGameDirStatus);
+        txtEngineStatus     = findViewById(R.id.txtEngineStatus);
+        txtViewportInfo     = findViewById(R.id.txtViewportInfo);
+        spnGraphicsPreset   = findViewById(R.id.spnGraphicsPreset);
+        spnFpsCap           = findViewById(R.id.spnFpsCap);
+        chkSkipMovies       = findViewById(R.id.chkSkipMovies);
+        chkToggleStances    = findViewById(R.id.chkToggleStances);
+        imgGameLogo         = findViewById(R.id.imgGameLogo);
+        imgLogoWatermark    = findViewById(R.id.imgLogoWatermark);
+        txtDeviceInfo       = findViewById(R.id.txtDeviceInfo);
+        txtGamepadStatus    = findViewById(R.id.txtGamepadStatus);
+
+        dlcBadges = new TextView[] {
+                findViewById(R.id.badgeDlcVergil),
+                findViewById(R.id.badgeDlcBloody),
+                findViewById(R.id.badgeDlcDante),
+                findViewById(R.id.badgeDlcBone),
+                findViewById(R.id.badgeDlcSamurai),
+                findViewById(R.id.badgeDlcGold)
+        };
+
+        ArrayAdapter<String> presetAdapter = new ArrayAdapter<>(
+                this,
+                android.R.layout.simple_spinner_dropdown_item,
+                new String[] {
+                        "Performance (720p • Low RAM)",
+                        "Balanced (900p • APEX Cloth)",
+                        "High (1080p • High Shadows)"
+                });
+        spnGraphicsPreset.setAdapter(presetAdapter);
+        spnGraphicsPreset.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override
+            public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
+                if (!launchBusy && !gameplayActive) {
+                    applyPresetSurfaceSize(position);
+                }
+            }
+            @Override
+            public void onNothingSelected(AdapterView<?> parent) {}
+        });
+
+        ArrayAdapter<String> fpsAdapter = new ArrayAdapter<>(
+                this,
+                android.R.layout.simple_spinner_dropdown_item,
+                new String[] { "60 FPS (Recommended)", "30 FPS (Battery)", "Uncapped" });
+        spnFpsCap.setAdapter(fpsAdapter);
+
+        vulkanSurfaceView.getHolder().addCallback(this);
+
+        btnGrantStorage.setOnClickListener(v -> requestStorageAccess());
+        btnSelectGameDir.setOnClickListener(v -> openGameDirPicker());
+        btnStart.setOnClickListener(v -> startEngineLaunch());
+    }
+
+    @SuppressWarnings("deprecation")
+    private void initLandscapeMetrics() {
+        DisplayMetrics dm = new DisplayMetrics();
+        getWindowManager().getDefaultDisplay().getRealMetrics(dm);
+        int w = Math.max(dm.widthPixels, dm.heightPixels);
+        int h = Math.max(1, Math.min(dm.widthPixels, dm.heightPixels));
+        panelWidth    = Math.max(w, 2);
+        panelHeight   = Math.max(h, 2);
+        surfaceWidth  = panelWidth;
+        surfaceHeight = panelHeight;
+        updateViewportLabel();
+    }
+
+    private void initBrandingAndDeviceInfo() {
+        String version = "?";
+        try {
+            version = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+        } catch (PackageManager.NameNotFoundException ignored) {}
+        TextView chipVersion = findViewById(R.id.chipVersion);
+        chipVersion.setText(getString(R.string.chip_version_fmt, version));
+
+        TextView txtCopyright = findViewById(R.id.txtCopyright);
+        txtCopyright.setText(getString(R.string.copyright_fmt, Calendar.getInstance().get(Calendar.YEAR)));
+
+        ActivityManager am = (ActivityManager) getSystemService(ACTIVITY_SERVICE);
+        ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
+        if (am != null) am.getMemoryInfo(mi);
+        double ramGb = mi.totalMem / (1024.0 * 1024.0 * 1024.0);
+
+        String soc = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S)
+                ? (Build.SOC_MANUFACTURER + " " + Build.SOC_MODEL) : Build.HARDWARE;
+        String abi = (Build.SUPPORTED_ABIS.length > 0) ? Build.SUPPORTED_ABIS[0] : "?";
+
+        txtDeviceInfo.setText(String.format(Locale.US,
+                "Model    %s %s\nAndroid  %s (API %d)\nSoC      %s\nRAM      %.1f GB\nABI      %s\nPanel    %d × %d",
+                Build.MANUFACTURER, Build.MODEL,
+                Build.VERSION.RELEASE, Build.VERSION.SDK_INT,
+                soc, ramGb, abi, panelWidth, panelHeight));
+    }
+
+    private void updateGamepadStatusLabel() {
+        if (txtGamepadStatus == null) return;
+        boolean physical = gamepadMapper.isPhysicalConnected();
+        txtGamepadStatus.setText(physical ? R.string.gamepad_physical : R.string.gamepad_touch);
+        txtGamepadStatus.setTextColor(getColor(physical ? R.color.status_ok : R.color.text_secondary));
+    }
+
+    /** Loads the logo from the user's own DMC-DevilMayCry.exe icon resources (BYOD, never bundled). */
+    private void loadGameLogoAsync(final String dirPath) {
+        if (dirPath.equals(logoLoadedForDir)) return;
+        ioExecutor.execute(() -> {
+            final Bitmap logo = GameLogoExtractor.loadFromGameDir(dirPath);
+            if (logo == null) return;
+            runOnUiThread(() -> {
+                logoLoadedForDir = dirPath;
+                imgGameLogo.setImageBitmap(logo);
+                imgLogoWatermark.setImageBitmap(logo);
+            });
+        });
+    }
+
+    private void updateViewportLabel() {
+        if (txtViewportInfo == null) return;
+        int preset = (spnGraphicsPreset != null) ? spnGraphicsPreset.getSelectedItemPosition() : 0;
+        if (preset < 0) preset = 0;
+        int[] render = ConfigGenerator.computeRenderSize(preset, panelWidth, panelHeight);
+        if (render[0] == panelWidth && render[1] == panelHeight) {
+            txtViewportInfo.setText(getString(R.string.viewport_fmt, panelWidth, panelHeight));
+        } else {
+            txtViewportInfo.setText(String.format(
+                    Locale.US, "Render: %d × %d → Panel: %d × %d",
+                    render[0], render[1], panelWidth, panelHeight));
+        }
+    }
+
+    private void applyPresetSurfaceSize(int preset) {
+        int[] render = ConfigGenerator.computeRenderSize(preset, panelWidth, panelHeight);
+        if (vulkanSurfaceView != null && surfaceReady) {
+            vulkanSurfaceView.getHolder().setFixedSize(render[0], render[1]);
+        }
+        updateViewportLabel();
+    }
+
+    private void restoreSavedPreferences() {
+        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        spnGraphicsPreset.setSelection(Math.max(0, Math.min(2, prefs.getInt(KEY_PRESET, 0))));
+        spnFpsCap.setSelection(Math.max(0, Math.min(2, prefs.getInt(KEY_FPS_IDX, 0))));
+        chkSkipMovies.setChecked(prefs.getBoolean(KEY_SKIP_MOVIE, true));
+        chkToggleStances.setChecked(prefs.getBoolean(KEY_TOGGLE_ST, true));
+        updateViewportLabel();
+
+        String savedDir = prefs.getString(KEY_GAME_DIR, null);
+        if (savedDir != null && !savedDir.isEmpty()) {
+            validateGameDirAsync(savedDir);
+        }
+    }
+
+    private void savePreferences() {
+        SharedPreferences.Editor ed = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit();
+        if (selectedGameDir != null) {
+            ed.putString(KEY_GAME_DIR, selectedGameDir);
+        }
+        ed.putInt(KEY_PRESET, spnGraphicsPreset.getSelectedItemPosition());
+        ed.putInt(KEY_FPS_IDX, spnFpsCap.getSelectedItemPosition());
+        ed.putBoolean(KEY_SKIP_MOVIE, chkSkipMovies.isChecked());
+        ed.putBoolean(KEY_TOGGLE_ST, chkToggleStances.isChecked());
+        ed.apply();
+    }
+
+    private boolean hasFullStorageAccess() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            return Environment.isExternalStorageManager();
+        }
+        return checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE)
+                == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private void updateStoragePermissionBanner() {
+        storageBanner.setVisibility(hasFullStorageAccess() ? View.GONE : View.VISIBLE);
+    }
+
+    private void requestStorageAccess() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Intent intent = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION);
+            intent.setData(Uri.parse("package:" + getPackageName()));
+            startActivityForResult(intent, REQ_MANAGE_ALL_FILES);
+        } else {
+            requestPermissions(
+                    new String[] {
+                            Manifest.permission.READ_EXTERNAL_STORAGE,
+                            Manifest.permission.WRITE_EXTERNAL_STORAGE
+                    },
+                    REQ_STORAGE_PERM);
+        }
+    }
+
+    private void openGameDirPicker() {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+        intent.addFlags(
+                Intent.FLAG_GRANT_READ_URI_PERMISSION
+                        | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+        startActivityForResult(intent, REQ_PICK_GAME_DIR);
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        updateStoragePermissionBanner();
+
+        if (requestCode == REQ_PICK_GAME_DIR && resultCode == RESULT_OK
+                && data != null && data.getData() != null) {
+            String resolved = tryResolveTreePath(data.getData());
+            if (resolved == null) {
+                gameDirValid = false;
+                selectedGameDir = null;
+                updateDlcBadges(0);
+                txtGameDirStatus.setText(R.string.err_tree_path_resolve);
+                txtGameDirStatus.setTextColor(getColor(R.color.status_err));
+                refreshStartButtonState();
+                return;
+            }
+            validateGameDirAsync(resolved);
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        updateStoragePermissionBanner();
+    }
+
+    private String tryResolveTreePath(Uri treeUri) {
+        if ("file".equalsIgnoreCase(treeUri.getScheme())) {
+            return treeUri.getPath();
+        }
+        if (!"com.android.externalstorage.documents".equals(treeUri.getAuthority())) {
+            return null;
+        }
+        String docId = DocumentsContract.getTreeDocumentId(treeUri);
+        if (docId == null) return null;
+        int colon = docId.indexOf(':');
+        if (colon < 0) return null;
+        String volume = docId.substring(0, colon);
+        String rel    = docId.substring(colon + 1);
+        String base   = "primary".equalsIgnoreCase(volume)
+                ? Environment.getExternalStorageDirectory().getAbsolutePath()
+                : ("/storage/" + volume);
+        return rel.isEmpty() ? base : (base + "/" + rel);
+    }
+
+    private void validateGameDirAsync(final String dirPath) {
+        gameDirValid = false;
+        selectedGameDir = null;
+        txtGameDirStatus.setText(R.string.status_validating_dir);
+        txtGameDirStatus.setTextColor(getColor(R.color.text_secondary));
+        refreshStartButtonState();
+
+        ioExecutor.execute(() -> {
+            String raw = NativeEngineBridge.nativeValidateGameDir(dirPath);
+            applyValidationResult(dirPath, raw);
+        });
+    }
+
+    private void applyValidationResult(final String dirPath, final String raw) {
+        final String[] parts = (raw != null) ? raw.split("\\|", 4) : new String[0];
+        final boolean ok = parts.length >= 3 && "OK".equals(parts[0]);
+        int maskTmp = 0;
+        if (parts.length >= 2) {
+            try { maskTmp = Integer.parseInt(parts[1]); } catch (NumberFormatException ignored) {}
+        }
+        final int dlcMask = maskTmp;
+        final String msg = (parts.length >= 4)
+                ? (parts[2] + " (" + parts[3] + ")")
+                : ((parts.length >= 3) ? parts[2] : "Validation failed");
+
+        runOnUiThread(() -> {
+            gameDirValid = ok;
+            selectedGameDir = ok ? dirPath : null;
+            updateDlcBadges(ok ? dlcMask : 0);
+            txtGameDirStatus.setText(ok ? (dirPath + "\n" + msg) : msg);
+            txtGameDirStatus.setTextColor(getColor(ok ? R.color.status_ok : R.color.status_err));
+            if (ok) {
+                savePreferences();
+                loadGameLogoAsync(dirPath);
+            }
+            refreshStartButtonState();
+        });
+    }
+
+    private void updateDlcBadges(int dlcMask) {
+        for (int i = 0; i < dlcBadges.length; ++i) {
+            boolean present = (dlcMask & (1 << i)) != 0;
+            dlcBadges[i].setBackgroundResource(present ? R.drawable.bg_badge_on : R.drawable.bg_badge_off);
+            dlcBadges[i].setTextColor(getColor(present ? R.color.status_ok : R.color.text_secondary));
+        }
+    }
+
+    private void refreshStartButtonState() {
+        btnStart.setEnabled(gameDirValid && !launchBusy);
+        btnSelectGameDir.setEnabled(!launchBusy);
+        spnGraphicsPreset.setEnabled(!launchBusy);
+        spnFpsCap.setEnabled(!launchBusy);
+        if (!launchBusy) {
+            btnStart.setText(R.string.btn_start);
+            launchProgress.setVisibility(View.GONE);
+        }
+    }
+
+    private void startEngineLaunch() {
+        if (!gameDirValid || selectedGameDir == null || launchBusy) {
+            return;
+        }
+        savePreferences();
+
+        /* The launcher is portrait; the game must boot on a landscape layout. Rotate
+         * first, then start the engine once the window is actually landscape. */
+        launchBusy = true;
+        refreshStartButtonState();
+        btnStart.setText(R.string.status_rotating);
+        txtEngineStatus.setText(R.string.status_rotating);
+        txtEngineStatus.setTextColor(getColor(R.color.text_secondary));
+        setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+        runWhenLandscape(this::launchEngineInLandscape);
+    }
+
+    private void runWhenLandscape(final Runnable action) {
+        final View root = getWindow().getDecorView();
+        final long deadline = SystemClock.uptimeMillis() + 2500L;
+        cancelPendingLandscapeLaunch();
+        pendingLandscapeLaunch = new Runnable() {
+            @Override
+            public void run() {
+                if (isFinishing() || isDestroyed() || pendingLandscapeLaunch != this) return;
+                boolean landscape = root.getWidth() > root.getHeight()
+                        && vulkanSurfaceView.getWidth() > vulkanSurfaceView.getHeight();
+                if (landscape || SystemClock.uptimeMillis() >= deadline) {
+                    pendingLandscapeLaunch = null;
+                    /* Short settle so surfaceChanged() for the rotation lands first. */
+                    fpsHandler.postDelayed(action, landscape ? 150L : 0L);
+                } else {
+                    fpsHandler.postDelayed(this, 50L);
+                }
+            }
+        };
+        fpsHandler.post(pendingLandscapeLaunch);
+    }
+
+    private void cancelPendingLandscapeLaunch() {
+        if (pendingLandscapeLaunch != null) {
+            fpsHandler.removeCallbacks(pendingLandscapeLaunch);
+            pendingLandscapeLaunch = null;
+        }
+    }
+
+    private void returnToPortraitLauncher() {
+        cancelPendingLandscapeLaunch();
+        setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
+    }
+
+    private void launchEngineInLandscape() {
+        if (isFinishing() || isDestroyed()) return;
+        int preset  = spnGraphicsPreset.getSelectedItemPosition();
+        int fpsIdx  = Math.max(0, Math.min(FPS_CAP_VALUES.length - 1, spnFpsCap.getSelectedItemPosition()));
+        int fpsCap  = FPS_CAP_VALUES[fpsIdx];
+        boolean skipMovies   = chkSkipMovies.isChecked();
+        boolean toggleStance = chkToggleStances.isChecked();
+
+        touchGamepadOverlay.setAngelDemonToggleMode(toggleStance);
+
+        /* Match Android SurfaceHolder fixed buffer resolution to the selected preset
+         * so DXVK Vulkan swapchain == D3D9 backbuffer (1:1 m_fsCopy) and Android's
+         * hardware display compositor (MDP/SurfaceFlinger) scales fullscreen at 0 GPU cost. */
+        applyPresetSurfaceSize(preset);
+
+        try {
+            ConfigGenerator.writeMobileConfigs(getFilesDir(), preset, fpsCap, panelWidth, panelHeight);
+        } catch (IOException e) {
+            onEngineError("Failed writing mobile DevilEngine.ini: " + e.getMessage());
+            return;
+        }
+
+        btnStart.setText(R.string.status_starting);
+        launchProgress.setProgress(5);
+        launchProgress.setVisibility(View.VISIBLE);
+
+        String res = NativeEngineBridge.nativeStartEngine(
+                engineBridge,
+                selectedGameDir,
+                getFilesDir().getAbsolutePath(),
+                preset,
+                fpsCap,
+                skipMovies,
+                toggleStance,
+                panelWidth,
+                panelHeight);
+
+        if (res == null || !res.startsWith("OK|")) {
+            String err = (res != null && res.contains("|")) ? res.substring(res.indexOf('|') + 1) : "Launch failed";
+            onEngineError(err);
+        }
+    }
+
+    private void updateFpsPillPosition() {
+        if (txtFpsCounter == null) return;
+        ViewGroup.LayoutParams rawLp = txtFpsCounter.getLayoutParams();
+        if (rawLp instanceof ViewGroup.MarginLayoutParams) {
+            ViewGroup.MarginLayoutParams lp = (ViewGroup.MarginLayoutParams) rawLp;
+            float density = getResources().getDisplayMetrics().density;
+            int leftDp = gamepadMapper.isPhysicalConnected() ? 42 : 148;
+            lp.setMarginStart(Math.round(leftDp * density));
+            lp.topMargin = Math.round(14 * density);
+            txtFpsCounter.setLayoutParams(lp);
+        }
+    }
+
+    private void startFpsOverlay() {
+        if (txtFpsCounter == null) return;
+        updateFpsPillPosition();
+        txtFpsCounter.setVisibility(View.VISIBLE);
+        if (!fpsPolling) {
+            fpsPolling = true;
+            lastFpsSampleMs = SystemClock.elapsedRealtime();
+            lastFpsPresents = NativeEngineBridge.nativeGetPresentCount();
+            fpsHandler.removeCallbacks(fpsPollRunnable);
+            fpsHandler.postDelayed(fpsPollRunnable, 500L);
+        }
+    }
+
+    private void stopFpsOverlay(boolean hideView) {
+        fpsPolling = false;
+        fpsHandler.removeCallbacks(fpsPollRunnable);
+        if (hideView && txtFpsCounter != null) {
+            txtFpsCounter.setVisibility(View.GONE);
+        }
+    }
+
+    @Override
+    public void onEngineStageChanged(final int stage, final String message) {
+        runOnUiThread(() -> {
+            if (stage < 0) {
+                launchBusy = false;
+                gameplayActive = false;
+                returnToPortraitLauncher();
+                stopFpsOverlay(true);
+                splashSurfaceView.setVisibility(View.GONE);
+                touchGamepadOverlay.setVisibility(View.GONE);
+                launcherContainer.setVisibility(View.VISIBLE);
+                txtEngineStatus.setText(message);
+                txtEngineStatus.setTextColor(getColor(R.color.text_secondary));
+                refreshStartButtonState();
+            } else if (stage >= 100) {
+                launchBusy = false;
+                gameplayActive = true;
+                splashSurfaceView.setVisibility(View.GONE);
+                launcherContainer.setVisibility(View.GONE);
+                touchGamepadOverlay.setVisibility(
+                        gamepadMapper.isPhysicalConnected() ? View.GONE : View.VISIBLE);
+                startFpsOverlay();
+                txtEngineStatus.setText(message);
+                txtEngineStatus.setTextColor(getColor(R.color.status_ok));
+            } else {
+                launchProgress.setProgress(Math.max(0, Math.min(100, stage)));
+                txtEngineStatus.setText(message);
+                btnStart.setText(getString(R.string.btn_loading_stage_fmt, stage));
+                txtEngineStatus.setTextColor(getColor(R.color.text_secondary));
+            }
+        });
+    }
+
+    @Override
+    public void onSplashVisibilityChanged(final boolean visible) {
+        runOnUiThread(() -> {
+            if (visible) {
+                launcherContainer.setVisibility(View.GONE);
+                splashSurfaceView.setVisibility(View.VISIBLE);
+            } else {
+                splashSurfaceView.setVisibility(View.GONE);
+                if (!gameplayActive) {
+                    launcherContainer.setVisibility(View.VISIBLE);
+                }
+            }
+        });
+    }
+
+    @Override
+    public void onEngineError(final String message) {
+        runOnUiThread(() -> {
+            launchBusy = false;
+            gameplayActive = false;
+            returnToPortraitLauncher();
+            stopFpsOverlay(true);
+            splashSurfaceView.setVisibility(View.GONE);
+            touchGamepadOverlay.setVisibility(View.GONE);
+            launcherContainer.setVisibility(View.VISIBLE);
+            txtEngineStatus.setText(message);
+            txtEngineStatus.setTextColor(getColor(R.color.status_err));
+            refreshStartButtonState();
+        });
+    }
+
+    @Override
+    public void onPhysicalGamepadActiveChanged(final boolean active) {
+        runOnUiThread(() -> {
+            updateGamepadStatusLabel();
+            if (gameplayActive) {
+                touchGamepadOverlay.setVisibility(active ? View.GONE : View.VISIBLE);
+                updateFpsPillPosition();
+            }
+        });
+    }
+
+    @Override
+    public void surfaceCreated(SurfaceHolder holder) {
+        surfaceReady = true;
+        int w = vulkanSurfaceView.getWidth();
+        int h = vulkanSurfaceView.getHeight();
+        if (w > 0 && h > 0) {
+            panelWidth  = Math.max(w, h);
+            panelHeight = Math.min(w, h);
+        }
+        int preset = (spnGraphicsPreset != null) ? Math.max(0, spnGraphicsPreset.getSelectedItemPosition()) : 0;
+        int[] render = ConfigGenerator.computeRenderSize(preset, panelWidth, panelHeight);
+        holder.setFixedSize(render[0], render[1]);
+        surfaceWidth  = render[0];
+        surfaceHeight = render[1];
+        updateViewportLabel();
+        NativeEngineBridge.nativeOnSurfaceCreated(holder.getSurface(), surfaceWidth, surfaceHeight);
+    }
+
+    @Override
+    public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
+        if (width > 0 && height > 0) {
+            surfaceWidth  = Math.max(width, height);
+            surfaceHeight = Math.min(width, height);
+        }
+        updateViewportLabel();
+        NativeEngineBridge.nativeOnSurfaceChanged(surfaceWidth, surfaceHeight);
+    }
+
+    @Override
+    public void surfaceDestroyed(SurfaceHolder holder) {
+        surfaceReady = false;
+        NativeEngineBridge.nativeOnSurfaceDestroyed();
+    }
+}

@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Portrait launcher backdrop: near-black base, crimson glow from the top, angel-blue glow from the bottom. -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item>
+        <shape android:shape="rectangle">
+            <solid android:color="#FF07070B" />
+        </shape>
+    </item>
+    <item>
+        <shape android:shape="rectangle">
+            <gradient
+                android:type="radial"
+                android:centerX="0.5"
+                android:centerY="0.0"
+                android:gradientRadius="520dp"
+                android:startColor="#66D62839"
+                android:endColor="#0007070B" />
+        </shape>
+    </item>
+    <item>
+        <shape android:shape="rectangle">
+            <gradient
+                android:type="radial"
+                android:centerX="0.5"
+                android:centerY="1.05"
+                android:gradientRadius="420dp"
+                android:startColor="#332EB8E6"
+                android:endColor="#0007070B" />
+        </shape>
+    </item>
+</layer-list>

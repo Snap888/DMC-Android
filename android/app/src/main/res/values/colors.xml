@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bg_root">#09090D</color>
+    <color name="bg_card">#E812131A</color>
+    <color name="bg_panel">#FF1A1C26</color>
+    <color name="border_subtle">#FF2C3042</color>
+    <color name="accent_crimson">#FFD62839</color>
+    <color name="accent_crimson_dark">#FF9E1B28</color>
+    <color name="accent_angel">#FF2EB8E6</color>
+    <color name="accent_demon">#FFE04F26</color>
+    <color name="text_primary">#FFF3F4F8</color>
+    <color name="text_secondary">#FFA4AABF</color>
+    <color name="status_ok">#FF3DD68C</color>
+    <color name="status_warn">#FFF2B84B</color>
+    <color name="status_err">#FFFF5C6C</color>
+    <color name="badge_on_bg">#333DD68C</color>
+    <color name="badge_off_bg">#3342475A</color>
+    <color name="btn_secondary_bg">#FF252836</color>
+    <color name="btn_disabled_bg">#FF2A2A32</color>
+</resources>
