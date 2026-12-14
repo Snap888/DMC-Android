@@ -11,6 +11,27 @@ your phone's storage at runtime and never modifies it.
 
 ---
 
+## Screenshots
+
+Captured on a POCO F3 (Snapdragon 870) with the built-in FPS counter on.
+
+<p align="center">
+  <img src="android/screenshots/combat-whip.jpg" alt="Combat with the touch HUD, 26 FPS" width="100%">
+</p>
+
+<table>
+  <tr>
+    <td><img src="android/screenshots/combat-fountain.jpg" alt="Combat near the fountain"></td>
+    <td><img src="android/screenshots/combat-execution.jpg" alt="Finishing an enemy"></td>
+  </tr>
+  <tr>
+    <td><img src="android/screenshots/combat-plaza.jpg" alt="Fighting in the plaza"></td>
+    <td><img src="android/screenshots/mission-complete.jpg" alt="Mission complete results screen"></td>
+  </tr>
+</table>
+
+---
+
 ## Status
 
 Playable up to Mission 2 on the test device, with no crashes in long sessions.
@@ -109,6 +130,30 @@ The build has been verified on **Windows** with these tools:
 | CMake | 3.22.1 |
 | Python (tools/tests) | 3.14 with `pefile`, `capstone` |
 | MinGW-w64 (host tests) | GCC, on `PATH` |
+
+### 1. Get the source
+
+```powershell
+git clone --recursive <repository-url>
+cd <repository-folder>
+git -C tools/pcrecomp apply ../../shims/third_party/patches/pcrecomp-lift32_cpu.patch
+python -m pip install pefile capstone
+```
+
+### 2. Regenerate the recompiled code from your own game files
+
+The repository contains no game code. The ~314,000 recompiled C functions are generated from **your** copy of
+the PC game with one command (about 10 minutes, nothing in the game folder is modified):
+
+```powershell
+python tools/regen_recomp.py --game-dir "D:\Games\DmC Devil May Cry"
+```
+
+`--game-dir` is the folder that contains `Binaries/`, `DevilGame/` and `Engine/`. The script checks the SHA-256 of
+the game executable and middleware DLLs, recompiles them, and finishes by verifying that all 543 generated files are
+byte-identical to the tested build. If it reports differences, your game files are not the expected Steam build.
+
+### 3. Build the APK
 
 ```powershell
 $env:JAVA_HOME = "<path-to-jdk17>"
