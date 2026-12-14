@@ -75,3 +75,6 @@ desktop.ini
 # --- Screenshots of game frames (copyrighted imagery) ----------------
 /tools/*.png
 /tools/*.jpg
+
+# --- Local regeneration test checkout --------------------------------
+/tools/_regen_check/

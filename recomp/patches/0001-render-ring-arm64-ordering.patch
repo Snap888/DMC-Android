@@ -1,0 +1,74 @@
+--- a/recomp/exe/recomp_exe_0001.c
++++ b/recomp/exe/recomp_exe_0001.c
+@@ -22722,0 +22723,2 @@
++    /* ARM64 TSO fix: acquire WritePointer published by GameThread (L_0042A550) */
++    atomic_fence();
+@@ -22723,0 +22726 @@
++    atomic_fence();
+@@ -22732,0 +22736 @@
++    atomic_fence();
+@@ -22733,0 +22738 @@
++    atomic_fence();
+@@ -22740,0 +22746 @@
++    atomic_fence();
+@@ -22758,0 +22765 @@
++    atomic_fence();
+@@ -23505,0 +23513,37 @@
++/* Reentrant producer serialization for GRenderCommandRingBuffer (0x02B18B4C).
++ * Prevents concurrent multi-producer WritePointer races if any worker thread ever
++ * enqueues an FRenderCommand alongside GameThread. */
++static volatile uint32_t g_dmc_rcmd_lock_tid = 0u;
++static uint32_t          g_dmc_rcmd_lock_depth = 0u;
++
++static inline void dmc_rcmd_lock(CPU *c, uint32_t ring_va) {
++    if (ring_va != 0x02B18B4Cu) return;
++    uint32_t tid = FS_RD32(c, 0x24u);
++    if (tid == 0u) tid = 1u;
++    if (__atomic_load_n(&g_dmc_rcmd_lock_tid, __ATOMIC_RELAXED) == tid) {
++        g_dmc_rcmd_lock_depth++;
++        return;
++    }
++    uint32_t expected = 0u;
++    while (!__atomic_compare_exchange_n(&g_dmc_rcmd_lock_tid, &expected, tid,
++                                        1, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
++        expected = 0u;
++        cpu_pause();
++    }
++    g_dmc_rcmd_lock_depth = 1u;
++}
++
++static inline void dmc_rcmd_unlock(CPU *c, uint32_t ring_va) {
++    if (ring_va != 0x02B18B4Cu) return;
++    uint32_t tid = FS_RD32(c, 0x24u);
++    if (tid == 0u) tid = 1u;
++    if (__atomic_load_n(&g_dmc_rcmd_lock_tid, __ATOMIC_RELAXED) == tid) {
++        if (g_dmc_rcmd_lock_depth > 1u) {
++            g_dmc_rcmd_lock_depth--;
++        } else {
++            g_dmc_rcmd_lock_depth = 0u;
++            __atomic_store_n(&g_dmc_rcmd_lock_tid, 0u, __ATOMIC_RELEASE);
++        }
++    }
++}
++
+@@ -23509,0 +23554 @@
++    dmc_rcmd_lock(c, c->ecx);
+@@ -23537,0 +23583 @@
++    atomic_fence();
+@@ -23548,0 +23595,2 @@
++    cpu_pause();
++    atomic_fence();
+@@ -23555,0 +23604 @@
++    atomic_fence();
+@@ -23565,0 +23615,2 @@
++    /* ARM64 TSO fix: ensure FRenderCommand payload & vtable are globally visible BEFORE WritePointer advances! */
++    atomic_fence();
+@@ -23568,0 +23620 @@
++    atomic_fence();
+@@ -23572,0 +23625 @@
++    dmc_rcmd_unlock(c, c->edx);
+@@ -23604,0 +23658,2 @@
++    /* ARM64 TSO fix: release ReadPointer only after FRenderCommand execution & destruction finish */
++    atomic_fence();
+@@ -23605,0 +23661 @@
++    atomic_fence();

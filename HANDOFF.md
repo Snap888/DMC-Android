@@ -271,6 +271,10 @@ Read-only binary reconnaissance uncovered four findings that remove what would o
 
 ---
 
+### 4.3 Git Repository & Lifted-Code Regeneration (`v0.7.3`)
+- The git repository (`main`, tag `v0.7.3`) tracks only hand-written source, build scripts, docs and code-free metadata. `.gitignore` excludes `Binaries/`, `DevilGame/`, `Engine/`, every generated lifted TU (`recomp/{exe,physx,apex,ntjobcode}/`, `recomp_dispatch.c`, `recomp_decls.h`, `recomp_sources.cmake`), `tools/rebased/`, `tools/analysis/` and game screenshots. DXVK, FFmpeg, libadrenotools and pcrecomp are submodules; local changes live in `shims/third_party/patches/` (`dxvk-android-arm64.patch`, `pcrecomp-lift32_cpu.patch`).
+- **`python tools/regen_recomp.py --game-dir <game folder>`** rebuilds all generated code from the user's own copy: links `Binaries/` (junction/symlink), runs `rebase_modules.py` (SHA-256 checks), replays `recomp/recomp_layout.txt.gz` (530 TUs, `313,767` function VA+size pairs, no code) through `lift_multi._worker_lift_chunk`, writes dispatch/decls/CMake, runs `fix_nop_fallthroughs.py`, `instrument_cxx_try.py`, `devirt_wwise_tus.py`, `optimize_wwise_tus.py`, applies `recomp/patches/*.patch`, then checks all `543` outputs against `recomp/recomp_generated.sha256` (CRLF-normalised). Verified from a clean `git worktree` checkout: **543/543 byte-identical in 8.0 min** (8 workers).
+- **Hand edits to generated TUs** must be captured as zero-context, additions-only patches in `recomp/patches/` (today: `0001-render-ring-arm64-ordering.patch`, the `GRenderCommandRingBuffer` ARM64 fences + producer lock in `recomp_exe_0001.c`). After any re-lift, unprune, split or hand edit, run `python tools/make_recomp_manifest.py` to refresh the layout and hash list.
 ## 5. Planned Multi-Module 32-Bit Guest Memory Map (Design Baseline)
 
 To support `DMC-DevilMayCry.exe` (`LARGE_ADDRESS_AWARE`) + lifted closed-source gameplay DLLs + UE3's runtime heap (`VirtualAlloc`/`HeapAlloc`/`malloc`) inside a single contiguous `mmap`'d 32-bit guest arena (`2.0 GB`–`3.0 GB` reserved virtual space on 64-bit Android; physical pages committed on demand by the kernel):
