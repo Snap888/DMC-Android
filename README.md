@@ -47,7 +47,7 @@ Playable up to Mission 2 on the test device, with no crashes in long sessions.
 
 ### Not yet verified / known limitations
 
-- Mission 2 results screen, **Bloody Palace** and **Vergil's Downfall** have not been played through on device yet.
+- **Bloody Palace** and **Vergil's Downfall** have not been played through on device yet.
 - 3D gameplay runs below 30 FPS on Snapdragon 870; performance work is ongoing.
 - Only tested on one Adreno device. Other GPUs (Mali, PowerVR, Xclipse) are untested (helio and low dimensity Likely wont work )
 - The touch HUD switches to the menu layout automatically on the front-end and after you open the pause menu.
@@ -228,8 +228,9 @@ Key design points:
 - [x] Win32 / CRT / audio / video / input / Steam shims
 - [x] Direct3D 9 → Vulkan rendering, title screen and main menu
 - [x] Mission 1 and Mission 2 gameplay on device
+- [x] Mission 2 results screen on device
 - [x] Portrait launcher and context-aware touch HUD
-- [ ] Verify Mission 2 results screen, Bloody Palace and Vergil's Downfall
+- [ ] Verify Bloody Palace and Vergil's Downfall
 - [ ] 30+ FPS in 3D gameplay (optimizing hot recompiled code)
 - [ ] Controller vibration, touch HUD opacity/size settings
 
