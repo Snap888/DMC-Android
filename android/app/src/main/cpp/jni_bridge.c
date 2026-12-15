@@ -7,6 +7,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <dirent.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "bink_ffmpeg_hle.h"
@@ -155,6 +157,9 @@ static void jni_emit_splash_vis(int visible) {
 typedef struct {
     char game_dir[1024];
     char internal_dir[1024];
+    int  vk_driver_mode;
+    char vk_driver_dir[1024];
+    char vk_driver_name[256];
     dmc_launch_config_t cfg;
 } launch_args_t;
 
@@ -163,8 +168,166 @@ static void on_first_present_hide_splash(void) {
     jni_emit_splash_vis(0);
 }
 
+/* ---- [PERF] telemetry: every 5 s log FPS, Present wall time, the busiest threads' CPU %
+ * and a few core clocks, so a logcat from a live test shows where a frame's time goes.
+ * Read-only /proc + /sys access on its own low-priority thread; never touches guest state. */
+#define DMC_PERF_MAX_THREADS 192
+typedef struct { int tid; unsigned long long ticks; } dmc_perf_prev_t;
+typedef struct { int tid; double pct; double wait_pct; char name[20]; } dmc_perf_row_t;
+/* shims/win32_kernel32.c: ns this OS thread slept in Wait*Object since the last call */
+uint64_t dmc_k32_take_wait_ns(int tid);
+
+static int dmc_perf_read_task(int tid, unsigned long long *ticks, char *name, size_t name_sz) {
+    char path[64], buf[512];
+    snprintf(path, sizeof(path), "/proc/self/task/%d/stat", tid);
+    FILE *f = fopen(path, "re");
+    if (!f) return -1;
+    size_t n = fread(buf, 1, sizeof(buf) - 1u, f);
+    fclose(f);
+    buf[n] = '\0';
+    char *lp = strchr(buf, '(');
+    char *rp = strrchr(buf, ')');
+    if (!lp || !rp || rp < lp || rp[1] != ' ' || rp[2] == '\0') return -1;
+    size_t nl = (size_t)(rp - lp - 1);
+    if (nl >= name_sz) nl = name_sz - 1u;
+    memcpy(name, lp + 1, nl);
+    name[nl] = '\0';
+    /* after ") ": field 3 = state ... field 14 = utime, field 15 = stime */
+    unsigned long long ut = 0, st = 0;
+    char *p = rp + 2;
+    int field = 3;
+    while (*p && field < 14) {
+        if (*p == ' ') field++;
+        p++;
+    }
+    if (field != 14 || sscanf(p, "%llu %llu", &ut, &st) != 2) return -1;
+    *ticks = ut + st;
+    return 0;
+}
+
+static long dmc_perf_read_khz(int cpu) {
+    char path[96], buf[32];
+    snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_cur_freq", cpu);
+    FILE *f = fopen(path, "re");
+    if (!f) return -1;
+    long v = -1;
+    if (fgets(buf, sizeof(buf), f)) v = strtol(buf, NULL, 10);
+    fclose(f);
+    return v;
+}
+
+static double dmc_perf_now_s(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+static void *dmc_perf_thread(void *arg) {
+    (void)arg;
+    (void)pthread_setname_np(pthread_self(), "DmCPerf");
+    static dmc_perf_prev_t prev[DMC_PERF_MAX_THREADS];
+    static dmc_perf_prev_t cur[DMC_PERF_MAX_THREADS];
+    static dmc_perf_row_t rows[DMC_PERF_MAX_THREADS];
+    int nprev = 0;
+    long hz = sysconf(_SC_CLK_TCK);
+    if (hz <= 0) hz = 100;
+    double t_prev = dmc_perf_now_s();
+    uint32_t presents_prev = 0u;
+    for (;;) {
+        sleep(5);
+        double t_now = dmc_perf_now_s();
+        double dt = t_now - t_prev;
+        if (dt <= 0.5) continue;
+
+        dmc_d3d9_stats_t st;
+        memset(&st, 0, sizeof(st));
+        dmc_d3d9_get_stats(&st);
+        uint64_t p_total_us = 0;
+        uint32_t p_max_us = 0, p_n = 0;
+        dmc_d3d9_take_present_timing(&p_total_us, &p_max_us, &p_n);
+        uint64_t q_wait_us = 0;
+        uint32_t q_polls = 0u;
+        dmc_d3d9_take_query_wait(&q_wait_us, &q_polls);
+        double fps = (double)(st.present_count - presents_prev) / dt;
+
+        int ncur = 0, nrows = 0;
+        DIR *d = opendir("/proc/self/task");
+        if (d) {
+            struct dirent *de;
+            while ((de = readdir(d)) != NULL && ncur < DMC_PERF_MAX_THREADS) {
+                int tid = atoi(de->d_name);
+                if (tid <= 0) continue;
+                unsigned long long ticks = 0;
+                char name[20];
+                if (dmc_perf_read_task(tid, &ticks, name, sizeof(name)) != 0) continue;
+                cur[ncur].tid = tid;
+                cur[ncur].ticks = ticks;
+                ncur++;
+                double wait_pct = (double)dmc_k32_take_wait_ns(tid) * 1e-7 / dt;
+                for (int i = 0; i < nprev; i++) {
+                    if (prev[i].tid == tid && ticks >= prev[i].ticks) {
+                        double pct = (double)(ticks - prev[i].ticks) * 100.0 / ((double)hz * dt);
+                        if (pct >= 1.0) {
+                            rows[nrows].tid = tid;
+                            rows[nrows].pct = pct;
+                            rows[nrows].wait_pct = wait_pct;
+                            snprintf(rows[nrows].name, sizeof(rows[nrows].name), "%s", name);
+                            nrows++;
+                        }
+                        break;
+                    }
+                }
+            }
+            closedir(d);
+        }
+        /* top 8 by CPU % (simple selection sort; nrows <= 192) */
+        char line[1024];
+        int off = snprintf(line, sizeof(line), "fps=%.1f present=%u avg_present=%.2fms max_present=%.2fms |",
+                           fps, st.present_count,
+                           p_n ? (double)p_total_us / 1000.0 / (double)p_n : 0.0,
+                           (double)p_max_us / 1000.0);
+        for (int k = 0; k < 8 && k < nrows; k++) {
+            int best = k;
+            for (int i = k + 1; i < nrows; i++) if (rows[i].pct > rows[best].pct) best = i;
+            dmc_perf_row_t tmp = rows[k]; rows[k] = rows[best]; rows[best] = tmp;
+            if (off > 0 && (size_t)off < sizeof(line)) {
+                off += snprintf(line + off, sizeof(line) - (size_t)off, " %s/%d=%.0f%%(w%.0f)",
+                                rows[k].name, rows[k].tid, rows[k].pct, rows[k].wait_pct);
+            }
+        }
+        LOGI("[PERF] %s", line);
+        LOGI("[PERF] cpu_khz c0=%ld c4=%ld c7=%ld threads=%d gpu_query_wait=%.0fms/s polls=%u",
+             dmc_perf_read_khz(0), dmc_perf_read_khz(4), dmc_perf_read_khz(7), ncur,
+             (double)q_wait_us / 1000.0 / dt, q_polls);
+
+        memcpy(prev, cur, sizeof(dmc_perf_prev_t) * (size_t)ncur);
+        nprev = ncur;
+        t_prev = t_now;
+        presents_prev = st.present_count;
+    }
+    return NULL;
+}
+
+static void dmc_perf_start_once(void) {
+    static int started = 0;
+    if (__atomic_exchange_n(&started, 1, __ATOMIC_ACQ_REL)) return;
+    pthread_t th;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 256u * 1024u);
+    if (pthread_create(&th, &attr, dmc_perf_thread, NULL) == 0) {
+        pthread_detach(th);
+    } else {
+        LOGW("[PERF] telemetry thread not started");
+    }
+    pthread_attr_destroy(&attr);
+}
+
 static void *launch_worker_thread(void *arg) {
     launch_args_t *la = (launch_args_t *)arg;
+
+    (void)pthread_setname_np(pthread_self(), "DmCGameMain");
+    dmc_perf_start_once();
 
     /* Load and paint UE3 Splash.bmp immediately if available */
     dmc_splash_image_t bmp;
@@ -214,6 +377,7 @@ static void *launch_worker_thread(void *arg) {
         int eff_h = (aw > 0 && ah > 0) ? ((aw >= ah) ? ah : aw) : target_h;
         dmc_d3d9_set_native_window(g_game_window, eff_w, eff_h);
     }
+    dmc_d3d9_set_vulkan_driver_mode(la->vk_driver_mode, la->vk_driver_dir, la->vk_driver_name);
     dmc_d3d9_set_first_present_cb(on_first_present_hide_splash);
     int rc = dmc_host_prepare_launch(&g_host, la->game_dir, la->internal_dir,
                                      &la->cfg, jni_emit_stage, jni_emit_error,
@@ -291,7 +455,8 @@ Java_org_dmcrecomp_port_NativeEngineBridge_nativeStartEngine(
         jstring gameDir, jstring internalDir,
         jint graphicsPreset, jint fpsCap,
         jboolean skipMovies, jboolean angelDemonToggle,
-        jint surfaceWidth, jint surfaceHeight) {
+        jint surfaceWidth, jint surfaceHeight,
+        jint vulkanDriverMode, jstring customDriverDir, jstring customDriverLib) {
     (void)clazz;
     if (!gameDir || !internalDir || !bridgeObj) {
         return (*env)->NewStringUTF(env, "ERR|Invalid launch parameters");
@@ -333,6 +498,17 @@ Java_org_dmcrecomp_port_NativeEngineBridge_nativeStartEngine(
     la->cfg.angel_demon_toggle = angelDemonToggle ? 1 : 0;
     la->cfg.surface_width      = (int)surfaceWidth;
     la->cfg.surface_height     = (int)surfaceHeight;
+    la->vk_driver_mode         = (int)vulkanDriverMode;
+    if (customDriverDir) {
+        const char *cd = (*env)->GetStringUTFChars(env, customDriverDir, NULL);
+        snprintf(la->vk_driver_dir, sizeof(la->vk_driver_dir), "%s", cd ? cd : "");
+        (*env)->ReleaseStringUTFChars(env, customDriverDir, cd);
+    }
+    if (customDriverLib) {
+        const char *cl = (*env)->GetStringUTFChars(env, customDriverLib, NULL);
+        snprintf(la->vk_driver_name, sizeof(la->vk_driver_name), "%s", cl ? cl : "");
+        (*env)->ReleaseStringUTFChars(env, customDriverLib, cl);
+    }
 
     g_launch_running = 1;
     pthread_t th;

@@ -28,6 +28,17 @@
 #define STEAM_MAX_CALL_RESULTS    128u
 #define STEAM_MAX_PENDING_EVENTS  64u
 
+/* Offline leaderboards: CallResults that complete with a real payload (bIOFailure=0).
+ * DmC's find handler (0x01804C40) skips its queued score writes when bIOFailure=1, which
+ * left the Mission Complete screen stuck on "Submitting score" forever. */
+#define STEAM_CB_LEADERBOARD_FIND_RESULT    0x450 /* 1104 LeaderboardFindResult_t */
+#define STEAM_CB_LEADERBOARD_SCORE_UPLOADED 0x452 /* 1106 LeaderboardScoreUploaded_t */
+#define STEAM_MAX_LEADERBOARDS    64u
+#define STEAM_LB_NAME_MAX         128u
+#define STEAM_LB_HANDLE_BASE      0x10000ULL
+#define STEAM_MAX_CR_PAYLOADS     64u
+#define STEAM_CR_PAYLOAD_MAX      32u
+
 typedef struct {
     uint32_t cb_va;
     int32_t  i_callback;
@@ -63,6 +74,19 @@ static uint32_t g_rs_name_va        = 0u;
 static uint32_t g_cb_param_va       = 0u;
 static uint32_t g_dlc_mask          = 0u;
 
+typedef struct {
+    uint64_t handle;
+    uint32_t size;
+    uint8_t  data[STEAM_CR_PAYLOAD_MAX];
+} steam_cr_payload_t;
+
+static steam_cr_payload_t g_cr_payloads[STEAM_MAX_CR_PAYLOADS];
+static uint32_t           g_cr_payload_count = 0u;
+static uint32_t           g_lb_names_va = 0u;   /* STEAM_MAX_LEADERBOARDS x STEAM_LB_NAME_MAX guest chars */
+static uint32_t           g_lb_count = 0u;
+static int32_t            g_lb_sort[STEAM_MAX_LEADERBOARDS];
+static int32_t            g_lb_display[STEAM_MAX_LEADERBOARDS];
+
 static uint64_t         g_next_api_call = 1ULL;
 static steam_cb_entry_t g_callbacks[STEAM_MAX_CALLBACKS];
 static uint32_t         g_cb_count = 0u;
@@ -91,6 +115,61 @@ static void steam_enqueue_event(int32_t i_cb, const void *data, uint32_t sz) {
 
 static int steam_valid_guest_ptr(uint32_t va) {
     return (va >= 0x00400000u && va < 0xC0000000u) ? 1 : 0;
+}
+
+static void steam_set_cr_payload(uint64_t h, const void *data, uint32_t sz) {
+    if (h == 0ULL || sz == 0u || sz > STEAM_CR_PAYLOAD_MAX) return;
+    if (g_cr_payload_count >= STEAM_MAX_CR_PAYLOADS) {
+        /* drop the oldest (its CallResult was never registered) */
+        for (uint32_t j = 0; j + 1u < g_cr_payload_count; ++j) g_cr_payloads[j] = g_cr_payloads[j + 1u];
+        g_cr_payload_count--;
+    }
+    steam_cr_payload_t *p = &g_cr_payloads[g_cr_payload_count++];
+    p->handle = h;
+    p->size = sz;
+    memset(p->data, 0, sizeof(p->data));
+    memcpy(p->data, data, sz);
+}
+
+static int steam_take_cr_payload(uint64_t h, uint8_t *out, uint32_t *out_sz) {
+    for (uint32_t i = 0; i < g_cr_payload_count; ++i) {
+        if (g_cr_payloads[i].handle != h) continue;
+        memcpy(out, g_cr_payloads[i].data, STEAM_CR_PAYLOAD_MAX);
+        *out_sz = g_cr_payloads[i].size;
+        for (uint32_t j = i; j + 1u < g_cr_payload_count; ++j) g_cr_payloads[j] = g_cr_payloads[j + 1u];
+        g_cr_payload_count--;
+        return 1;
+    }
+    return 0;
+}
+
+/* Index of a leaderboard by exact name (Steam names are case-sensitive); creates it if asked. */
+static int steam_lb_index(uint32_t name_va, int32_t sort, int32_t display) {
+    if (!g_lb_names_va || !steam_valid_guest_ptr(name_va)) return -1;
+    char name[STEAM_LB_NAME_MAX];
+    size_t n = 0;
+    const uint8_t *src = (const uint8_t *)guest_ptr(name_va);
+    while (n < STEAM_LB_NAME_MAX - 1u && src[n] != 0u) { name[n] = (char)src[n]; n++; }
+    if (n == 0u || src[n] != 0u) return -1;            /* empty or over-long name */
+    name[n] = '\0';
+    for (uint32_t i = 0; i < g_lb_count; ++i) {
+        if (strcmp((const char *)guest_ptr(g_lb_names_va + i * STEAM_LB_NAME_MAX), name) == 0) {
+            if (sort > 0) g_lb_sort[i] = sort;
+            if (display > 0) g_lb_display[i] = display;
+            return (int)i;
+        }
+    }
+    if (g_lb_count >= STEAM_MAX_LEADERBOARDS) return -1;
+    uint32_t idx = g_lb_count++;
+    memcpy(guest_ptr(g_lb_names_va + idx * STEAM_LB_NAME_MAX), name, n + 1u);
+    g_lb_sort[idx] = sort > 0 ? sort : 2;          /* k_ELeaderboardSortMethodDescending */
+    g_lb_display[idx] = display > 0 ? display : 1; /* k_ELeaderboardDisplayTypeNumeric */
+    return (int)idx;
+}
+
+static int steam_lb_from_handle(uint64_t h) {
+    if (h < STEAM_LB_HANDLE_BASE || h >= STEAM_LB_HANDLE_BASE + g_lb_count) return -1;
+    return (int)(h - STEAM_LB_HANDLE_BASE);
 }
 
 static void steam_invoke_thiscall(CPU *c, uint32_t fn_va, uint32_t this_va,
@@ -167,10 +246,8 @@ static void st_t9_0(CPU *c) { hle_ret_thiscall(c, 9u, 0u); }
 static void st_t0_0_u64(CPU *c) { st_ret64(c, 0u, steam_alloc_api_call()); }
 static void st_t1_0_u64(CPU *c) { st_ret64(c, 1u, steam_alloc_api_call()); }
 static void st_t2_0_u64(CPU *c) { st_ret64(c, 2u, steam_alloc_api_call()); }
-static void st_t3_0_u64(CPU *c) { st_ret64(c, 3u, steam_alloc_api_call()); }
 static void st_t4_0_u64(CPU *c) { st_ret64(c, 4u, steam_alloc_api_call()); }
 static void st_t5_0_u64(CPU *c) { st_ret64(c, 5u, steam_alloc_api_call()); }
-static void st_t6_0_u64(CPU *c) { st_ret64(c, 6u, steam_alloc_api_call()); }
 
 /* Non-NULL empty const char* stubs (UE3 FUTF8ToTCHAR dereferences result directly) */
 static void st_t1_empty_str(CPU *c) { hle_ret_thiscall(c, 1u, g_str_empty_va); }
@@ -255,6 +332,66 @@ static void stats_StoreStats(CPU *c) {
     memcpy(ev + 8, &res, 4);
     steam_enqueue_event(STEAM_CB_USER_STATS_STORED, ev, sizeof(ev));
     hle_ret_thiscall(c, 0u, 1u);
+}
+/* LeaderboardFindResult_t (16 B, pack 8): +0 SteamLeaderboard_t, +8 bLeaderboardFound */
+static void stats_find_lb_common(CPU *c, uint32_t nargs, int32_t sort, int32_t display) {
+    uint32_t name_va = hle_arg(c, 1u);
+    uint64_t h = steam_alloc_api_call();
+    int idx = steam_lb_index(name_va, sort, display);
+    if (idx >= 0) {
+        uint8_t r[16];
+        memset(r, 0, sizeof(r));
+        uint64_t lb = STEAM_LB_HANDLE_BASE + (uint64_t)idx;
+        memcpy(r + 0, &lb, 8);
+        r[8] = 1u;
+        steam_set_cr_payload(h, r, sizeof(r));
+        dmc_hle_log("STEAM_LB", "Find%sLeaderboard('%s') -> lb=%llu call=%llu",
+                    nargs == 3u ? "OrCreate" : "", (const char *)guest_ptr(g_lb_names_va + (uint32_t)idx * STEAM_LB_NAME_MAX),
+                    (unsigned long long)lb, (unsigned long long)h);
+    }
+    st_ret64(c, nargs, h);
+}
+static void stats_FindOrCreateLeaderboard(CPU *c) {
+    stats_find_lb_common(c, 3u, (int32_t)hle_arg(c, 2u), (int32_t)hle_arg(c, 3u));
+}
+static void stats_FindLeaderboard(CPU *c) {
+    stats_find_lb_common(c, 1u, 0, 0);
+}
+static void stats_GetLeaderboardName(CPU *c) {
+    uint64_t lb = (uint64_t)hle_arg(c, 1u) | ((uint64_t)hle_arg(c, 2u) << 32);
+    int idx = steam_lb_from_handle(lb);
+    hle_ret_thiscall(c, 2u, idx >= 0 ? g_lb_names_va + (uint32_t)idx * STEAM_LB_NAME_MAX : g_str_empty_va);
+}
+static void stats_GetLeaderboardSortMethod(CPU *c) {
+    int idx = steam_lb_from_handle((uint64_t)hle_arg(c, 1u) | ((uint64_t)hle_arg(c, 2u) << 32));
+    hle_ret_thiscall(c, 2u, idx >= 0 ? (uint32_t)g_lb_sort[idx] : 0u);
+}
+static void stats_GetLeaderboardDisplayType(CPU *c) {
+    int idx = steam_lb_from_handle((uint64_t)hle_arg(c, 1u) | ((uint64_t)hle_arg(c, 2u) << 32));
+    hle_ret_thiscall(c, 2u, idx >= 0 ? (uint32_t)g_lb_display[idx] : 0u);
+}
+/* UploadLeaderboardScore(lb64, eMethod, nScore, pDetails, cDetails) ->
+ * LeaderboardScoreUploaded_t (32 B, pack 8): +0 bSuccess, +8 hLeaderboard, +16 nScore,
+ * +20 bScoreChanged, +24 nGlobalRankNew, +28 nGlobalRankPrevious */
+static void stats_UploadLeaderboardScore(CPU *c) {
+    uint64_t lb = (uint64_t)hle_arg(c, 1u) | ((uint64_t)hle_arg(c, 2u) << 32);
+    int32_t score = (int32_t)hle_arg(c, 4u);
+    uint64_t h = steam_alloc_api_call();
+    if (steam_lb_from_handle(lb) >= 0) {
+        uint8_t r[32];
+        memset(r, 0, sizeof(r));
+        int32_t rank_new = 1, rank_prev = 0;
+        r[0] = 1u;
+        memcpy(r + 8, &lb, 8);
+        memcpy(r + 16, &score, 4);
+        r[20] = 1u;
+        memcpy(r + 24, &rank_new, 4);
+        memcpy(r + 28, &rank_prev, 4);
+        steam_set_cr_payload(h, r, sizeof(r));
+        dmc_hle_log("STEAM_LB", "UploadLeaderboardScore(lb=%llu, score=%d) -> call=%llu (offline OK)",
+                    (unsigned long long)lb, score, (unsigned long long)h);
+    }
+    st_ret64(c, 6u, h);
 }
 static void stats_GetAchievement(CPU *c) {
     uint32_t pb = hle_arg(c, 2u);
@@ -470,6 +607,9 @@ static void init_steam_proxies(void) {
     g_str_empty_va   = dmc_com_alloc(8u,  4u); ((char *)guest_ptr(g_str_empty_va))[0] = '\0';
     g_rs_name_va     = dmc_com_alloc(260u, 4u);
     g_cb_param_va    = dmc_com_alloc(256u, 8u);
+    g_lb_names_va    = dmc_com_alloc(STEAM_MAX_LEADERBOARDS * STEAM_LB_NAME_MAX, 4u);
+    if (g_lb_names_va) memset(guest_ptr(g_lb_names_va), 0, STEAM_MAX_LEADERBOARDS * STEAM_LB_NAME_MAX);
+    g_lb_count = 0u;
 
     /* ISteamApps004..005 (Steamworks SDK 1.20-1.22, verified against DMC-DevilMayCry.exe) */
     static const dmc_hle_fn_t k_apps_vt[24] = {
@@ -582,16 +722,16 @@ static void init_steam_proxies(void) {
         /* 19 +0x4C */ st_t4_0,              /* GetUserAchievement(CSteamID, const char*, bool*) */
         /* 20 +0x50 */ st_t5_0,              /* GetUserAchievementAndUnlockTime(CSteamID, const char*, bool*, uint32*) */
         /* 21 +0x54 */ st_t1_0,              /* ResetAllStats(bool) [0x017F64DA, 0x018001AF] */
-        /* 22 +0x58 */ st_t3_0_u64,          /* FindOrCreateLeaderboard(pchName, eSort, eDisplay) -> SteamAPICall_t [0x01805FA0] */
-        /* 23 +0x5C */ st_t1_0_u64,          /* FindLeaderboard(pchName) -> SteamAPICall_t [0x017F82CE] */
-        /* 24 +0x60 */ st_t2_empty_str,      /* GetLeaderboardName(SteamLeaderboard_t) -> const char* [0x01801E44, 0x01804CE2] */
+        /* 22 +0x58 */ stats_FindOrCreateLeaderboard, /* FindOrCreateLeaderboard(pchName, eSort, eDisplay) -> SteamAPICall_t [0x01805FA0] */
+        /* 23 +0x5C */ stats_FindLeaderboard, /* FindLeaderboard(pchName) -> SteamAPICall_t [0x017F82CE] */
+        /* 24 +0x60 */ stats_GetLeaderboardName, /* GetLeaderboardName(SteamLeaderboard_t) -> const char* [0x01801E44, 0x01804CE2] */
         /* 25 +0x64 */ st_t2_0,              /* GetLeaderboardEntryCount(SteamLeaderboard_t) [0x0180146E, 0x01801F01, 0x01804EF1] */
-        /* 26 +0x68 */ st_t2_0,              /* GetLeaderboardSortMethod(SteamLeaderboard_t) [0x01804F0D] */
-        /* 27 +0x6C */ st_t2_0,              /* GetLeaderboardDisplayType(SteamLeaderboard_t) [0x01804FDC] */
+        /* 26 +0x68 */ stats_GetLeaderboardSortMethod, /* GetLeaderboardSortMethod(SteamLeaderboard_t) [0x01804F0D] */
+        /* 27 +0x6C */ stats_GetLeaderboardDisplayType, /* GetLeaderboardDisplayType(SteamLeaderboard_t) [0x01804FDC] */
         /* 28 +0x70 */ st_t5_0_u64,          /* DownloadLeaderboardEntries(lb64, eReq, nStart, nEnd) -> SteamAPICall_t [0x01804790] */
         /* 29 +0x74 */ st_t4_0_u64,          /* DownloadLeaderboardEntriesForUsers(lb64, CSteamID*, int) -> SteamAPICall_t */
         /* 30 +0x78 */ st_t6_0,              /* GetDownloadedLeaderboardEntry(h64, idx, entry*, details*, max) [0x01802056] */
-        /* 31 +0x7C */ st_t6_0_u64,          /* UploadLeaderboardScore(lb64, method, score, details*, count) -> SteamAPICall_t [0x01803264] */
+        /* 31 +0x7C */ stats_UploadLeaderboardScore, /* UploadLeaderboardScore(lb64, method, score, details*, count) -> SteamAPICall_t [0x01803264] */
         /* 32 +0x80 */ st_t4_0_u64,          /* AttachLeaderboardUGC(lb64, ugc64) -> SteamAPICall_t */
         /* 33 +0x84 */ st_t0_0_u64,          /* GetNumberOfCurrentPlayers() -> SteamAPICall_t [0x017FFDC3] */
         /* 34 +0x88 */ st_t0_0_u64,          /* RequestGlobalAchievementPercentages() -> SteamAPICall_t */
@@ -846,14 +986,20 @@ static void steam_RunCallbacks(CPU *c) {
             if (!fn_run_cr) continue;
 
             memset(guest_ptr(g_cb_param_va), 0, 256u);
+            uint8_t payload[STEAM_CR_PAYLOAD_MAX];
+            uint32_t payload_sz = 0u;
+            int has_payload = steam_take_cr_payload(cur.handle, payload, &payload_sz);
+            if (has_payload) memcpy(guest_ptr(g_cb_param_va), payload, payload_sz);
             uint32_t args[4] = {
                 g_cb_param_va,
-                1u, /* bIOFailure = true (offline mode -> cleanly finishes leaderboard/stats wait) */
+                /* offline leaderboards complete with real data; everything else keeps
+                 * bIOFailure = true (cleanly finishes stats/other waits) */
+                has_payload ? 0u : 1u,
                 (uint32_t)(cur.handle & 0xFFFFFFFFu),
                 (uint32_t)(cur.handle >> 32)
             };
-            dmc_hle_log("STEAM_CB", "CallResult cb=0x%08X h=%llu -> Run(bIOFailure=1) fn=0x%08X",
-                        cur.cb_va, (unsigned long long)cur.handle, fn_run_cr);
+            dmc_hle_log("STEAM_CB", "CallResult cb=0x%08X h=%llu -> Run(bIOFailure=%u) fn=0x%08X",
+                        cur.cb_va, (unsigned long long)cur.handle, args[1], fn_run_cr);
             steam_invoke_thiscall(c, fn_run_cr, cur.cb_va, args, 4u);
         }
 
@@ -937,7 +1083,8 @@ void dmc_register_steam_api_hle(void) {
     g_steam_apps_va = g_steam_user_va = g_steam_friends_va = 0u;
     g_steam_stats_va = g_steam_storage_va = g_steam_utils_va = 0u;
     g_steam_mm_va = g_steam_gs_va = g_steam_gs_stats_va = 0u;
-    g_str_empty_va = g_rs_name_va = g_cb_param_va = 0u;
+    g_str_empty_va = g_rs_name_va = g_cb_param_va = g_lb_names_va = 0u;
+    g_lb_count = g_cr_payload_count = 0u;
     g_next_api_call = 1ULL;
     g_cb_count = g_cr_count = g_ev_count = g_cb_gen = 0u;
     g_in_run_callbacks = 0;

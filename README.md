@@ -1,6 +1,6 @@
 # DmC: Devil May Cry — Android Native Port (Static Recompilation)
 
-> **v0.7.3** · `arm64-v8a` · Vulkan 
+> **v0.7.10** · `arm64-v8a` · Vulkan
 
 An unofficial, fan-made project that runs the **PC (Win32) version of DmC: Devil May Cry** natively on Android phones.
 The original x86-32 game code is **statically recompiled** ahead of time into C and compiled for ARM64; there is
@@ -40,44 +40,48 @@ Playable up to Mission 2 on the test device, with no crashes in long sessions.
 |---|---|
 | Test device | POCO F3 (Snapdragon 870 / Adreno 650, Android 13) |
 | Longest verified session | 17 min 51 s in Mission 2, 0 crashes, 11 autosaves |
-| Frame rate (median) | ~60 FPS menus · ~28 FPS cutscenes · ~27 FPS 3D gameplay |
+| Frame rate | ~60 FPS menus · ~28 FPS cutscenes · ~22–47 FPS 3D gameplay (varies with combat load & thermals) |
 | Video / audio | Bink cutscenes (FFmpeg), Wwise audio via AAudio |
 | Physics | PhysX 2.8.4 + APEX cloth working |
+| GPU drivers | Bundled Mesa 26 Turnip, System Vulkan, or custom imported `.zip` drivers (`libadrenotools`) |
 | DLC | All 6 DLC packages detected and loaded |
 
 ### Not yet verified / known limitations
 
 - **Bloody Palace** and **Vergil's Downfall** have not been played through on device yet.
-- 3D gameplay runs below 30 FPS on Snapdragon 870; performance work is ongoing.
-- Only tested on one Adreno device. Other GPUs (Mali, PowerVR, Xclipse) are untested (helio and low dimensity Likely wont work )
+- 3D combat reaches ~29–47 FPS on Snapdragon 870 after CPU/sync/heap passes (`0.7.4`–`0.7.9`), with dips during heavy multi-voice combat and thermal throttling; performance work is ongoing.
+- Primarily tested on Adreno 650 (POCO F3). Other Adreno GPUs can now try custom Turnip `.zip` drivers or **System Vulkan** from the launcher. Non-Adreno GPUs (Mali, PowerVR, Xclipse) are untested and Helio / low-end Dimensity devices likely will not work.
 - The touch HUD switches to the menu layout automatically on the front-end and after you open the pause menu.
   Real-time (in-engine) cutscenes keep the combat layout; use **Pause (Start)** to skip them.
 - Controller vibration (`XInputSetState`) is not implemented yet.
-- Minor bugs : Dante sometimes Stuck on crouch position and unable to move, Press attack or jump to fix this, Will fix later
-- Control Custom UI coming soon
+- Minor bug: Dante sometimes gets stuck in a crouch position and cannot move — press attack or jump to unstick (fix planned).
+- Touch control layout/opacity customization UI coming soon.
 
 
 ---
 
 ## Features
 
-- **Native ARM64 code** — ~314,000 game functions recompiled from x86-32 to C, plus PhysX, APEX and NTJobCode.
-- **Direct3D 9 → Vulkan** through DXVK Native, with a bundled **Mesa Turnip** driver for Adreno GPUs.
+- **Native ARM64 code** — ~314,000 game functions recompiled from x86-32 to C (with all-TU direct calls and NEON-optimized Wwise DSP), plus PhysX, APEX and NTJobCode.
+- **Direct3D 9 → Vulkan** through DXVK Native, with persistent Mesa on-disk shader caching and a bundled **Mesa 26 Turnip** driver for Adreno GPUs.
+- **Custom GPU Driver Manager (`.zip`)**
+  - Import one or multiple Adrenotools-format Turnip / Adreno `.zip` drivers directly in the launcher (automatically validated for `arm64-v8a` and extracted to app-private storage)
+  - Dropdown selector to switch between **Bundled Turnip**, **System Vulkan**, and any imported custom driver (with isolated per-driver shader caches and one-tap removal)
 - **Portrait launcher**
   - Pick your game folder, with integrity checks of the game executable and middleware DLLs
   - DLC detection badges
   - Graphics presets (720p / 900p / 1080p render, hardware-upscaled to the panel)
-  - Frame-rate cap (60 / 30 / uncapped) and option to skip intro movies
+  - Frame-rate cap (60 / 30 / uncapped), camera swipe sensitivity slider (`0.3x–3.0x`), and option to skip intro movies
   - Device info card; game logo is read from your own copy of the game
-- **Landscape gameplay** with an immersive full-screen view and a live FPS counter.
+- **Landscape gameplay** with an immersive full-screen view, Android Game Mode support, and a live FPS counter.
 - **Context-aware touch controls**
-  - *Combat layout* — virtual stick, camera drag, Angel/Demon wings (one-tap Angel Lift / Demon Pull),
+  - *Combat layout* — virtual stick, velocity-based camera swipe, Angel/Demon wings (one-tap Angel Lift / Demon Pull),
     sword, guns, dodge, heavy, jump, one-tap Angel/Demon attacks, Devil Trigger, weapon-cycle buttons.
   - *Menu layout* — D-pad, A/B/X/Y buttons matching the on-screen prompts, LB/RB/LT/RT, Start/Back.
   - A mode chip lets you switch layouts manually at any time.
 - **Physical controllers** — Bluetooth/USB gamepads work through XInput; the touch HUD hides automatically.
-- **Offline Steam stub** — a clean-room replacement for the Steam API (saves, stats and DLC detection work offline).
-- Saves, configs and logs are stored in the app's private storage, never in the game folder.
+- **Offline Steam stub** — a clean-room replacement for the Steam API (saves, stats, offline leaderboard submission on Mission Complete, and 6-DLC detection).
+- Saves, configs, custom drivers, shader caches and logs are stored in the app's private storage, never in the game folder.
 
 ---
 
@@ -103,7 +107,8 @@ Playable up to Mission 2 on the test device, with no crashes in long sessions.
 3. Open **DmC Recomp**, tap **Grant Access** and allow *All files access*.
 4. Tap **Select Game Folder** and choose the folder that contains `Binaries/`, `DevilGame/` and `Engine/`.
    Wait for the integrity check to finish (green status).
-5. Pick a graphics preset and frame-rate cap, then tap **START**. The screen rotates to landscape and the game boots.
+5. *(Optional)* In **GPU Driver (Vulkan)**, keep **Bundled Turnip**, switch to **System Vulkan**, or tap **+ Add Driver (.zip)** to import one or more custom Adrenotools Turnip `.zip` drivers and choose them from the dropdown.
+6. Pick a graphics preset and frame-rate cap, then tap **START**. The screen rotates to landscape and the game boots.
 
 ### Wireless install with ADB (optional)
 
@@ -228,11 +233,12 @@ Key design points:
 - [x] Win32 / CRT / audio / video / input / Steam shims
 - [x] Direct3D 9 → Vulkan rendering, title screen and main menu
 - [x] Mission 1 and Mission 2 gameplay on device
-- [x] Mission 2 results screen on device
-- [x] Portrait launcher and context-aware touch HUD
+- [x] Mission Complete results screen & offline leaderboard submission fix
+- [x] Portrait launcher, custom Vulkan/Turnip `.zip` driver manager, and context-aware touch HUD
+- [x] Touch camera swipe sensitivity setting & combat CPU/heap/sync optimization passes (`0.7.4`–`0.7.9`)
 - [ ] Verify Bloody Palace and Vergil's Downfall
-- [ ] 30+ FPS in 3D gameplay (optimizing hot recompiled code)
-- [ ] Controller vibration, touch HUD opacity/size settings
+- [ ] Sustained 30+ FPS in heavy 3D combat (thermal / audio / NTJobCode optimization)
+- [ ] Controller vibration, touch HUD opacity/size/layout customization
 
 ---
 

@@ -20,7 +20,8 @@ Steps:
   5. tools/fix_nop_fallthroughs.py, tools/instrument_cxx_try.py
   6. tools/devirt_wwise_tus.py, tools/optimize_wwise_tus.py   (Wwise fast path)
   7. recomp/patches/*.patch       hand-written fixes (added lines only, zero context)
-  8. verify every generated file against recomp/recomp_generated.sha256
+  8. tools/devirt_all_tus.py      constant guest calls -> direct C calls (all TUs)
+  9. verify every generated file against recomp/recomp_generated.sha256
 
 Requires Python 3.10+ with pefile and capstone, and the tools/pcrecomp submodule with
 shims/third_party/patches/pcrecomp-lift32_cpu.patch applied. Takes roughly 10-30 minutes.
@@ -49,7 +50,7 @@ EXE_REL = os.path.join("Binaries", "Win32", "DMC-DevilMayCry.exe")
 
 
 def step(n, msg):
-    print(f"\n=== [{n}/8] {msg} ===", flush=True)
+    print(f"\n=== [{n}/9] {msg} ===", flush=True)
 
 
 def die(msg):
@@ -280,7 +281,9 @@ def main():
     run_tool("optimize_wwise_tus.py")
     step(7, "Hand-written fixes")
     apply_hand_patches()
-    step(8, "Verify against the tested build")
+    step(8, "Direct calls")
+    run_tool("devirt_all_tus.py")
+    step(9, "Verify against the tested build")
     ok, bad = verify()
     mins = (time.time() - t0) / 60
     if bad:

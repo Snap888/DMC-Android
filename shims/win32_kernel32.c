@@ -43,6 +43,7 @@ static inline void k32_unlock(k32_mutex_t *m)       { pthread_mutex_unlock(m); }
  * UE3 Case-Insensitive VFS & Virtual CWD (AGENTS.md 3.5)
  * ========================================================================= */
 static k32_mutex_t g_vfs_lock;
+static void vfs_lcache_reset(int init_lock);
 static int         g_vfs_init = 0;
 static char        g_game_dir[1024];
 static char        g_user_dir[1024];
@@ -71,6 +72,7 @@ void dmc_kernel32_vfs_init(const char *game_dir, const char *user_data_dir) {
         k32_lock_init(&g_vfs_lock);
         g_vfs_init = 1;
     }
+    vfs_lcache_reset(1);   /* game/user dirs may differ from a previous init */
     memset((void *)g_dll_attached, 0, sizeof(g_dll_attached));
     snprintf(g_game_dir, sizeof(g_game_dir), "%s", game_dir ? game_dir : ".");
     snprintf(g_user_dir, sizeof(g_user_dir), "%s", user_data_dir ? user_data_dir : "tools/userdata_p4");
@@ -88,6 +90,7 @@ void dmc_kernel32_vfs_shutdown(void) {
     if (g_vfs_init) {
         k32_lock_destroy(&g_vfs_lock);
         g_vfs_init = 0;
+        vfs_lcache_reset(0);
     }
 }
 
@@ -199,26 +202,130 @@ void dmc_vfs_set_cwd(const char *new_cwd) {
     k32_unlock(&g_vfs_lock);
 }
 
+/* Lookup cache for read-path resolution. UE3 retries missing localization files
+ * (UnrealEd.INT, Engine.INT, NTEditor.INT, ...) thousands of times per session, and
+ * every miss used to stat + opendir/readdir both the user and the game trees (the
+ * game thread's largest getdents/opendir cost in simpleperf). The game directory is
+ * read-only, so its hits and misses can be cached for good; a userDataDir miss is only
+ * trusted while g_vfs_ud_gen is unchanged, and every userDataDir mutation goes through
+ * dmc_vfs_resolve_write_path() (or dmc_vfs_invalidate_lookup_cache()), which bumps it.
+ * userDataDir hits are never cached (files there can be removed or renamed). Callers
+ * still log every failed open exactly as before. */
+#define VFS_LCACHE_SIZE  4096u          /* power of two */
+#define VFS_LCACHE_PROBE 8u
+typedef struct {
+    uint64_t h;
+    uint32_t ud_gen;
+    uint8_t  used;
+    uint8_t  is_ud;
+    uint8_t  game_found;
+    char    *key;    /* normalized rel path, lowercase */
+    char    *host;   /* resolved game-dir host path when game_found */
+} vfs_lcache_ent_t;
+static vfs_lcache_ent_t g_vfs_lcache[VFS_LCACHE_SIZE];
+static k32_mutex_t      g_vfs_lcache_lock;
+static int              g_vfs_lcache_lock_init = 0;
+static volatile uint32_t g_vfs_ud_gen = 1u;
+
+static void vfs_lcache_reset(int init_lock) {
+    if (!g_vfs_lcache_lock_init) {
+        if (!init_lock) return;
+        k32_lock_init(&g_vfs_lcache_lock);
+        g_vfs_lcache_lock_init = 1;
+    }
+    k32_lock(&g_vfs_lcache_lock);
+    for (uint32_t i = 0; i < VFS_LCACHE_SIZE; ++i) {
+        free(g_vfs_lcache[i].key);
+        free(g_vfs_lcache[i].host);
+        memset(&g_vfs_lcache[i], 0, sizeof(g_vfs_lcache[i]));
+    }
+    k32_unlock(&g_vfs_lcache_lock);
+}
+
+void dmc_vfs_invalidate_lookup_cache(void) {
+    __atomic_add_fetch(&g_vfs_ud_gen, 1u, __ATOMIC_ACQ_REL);
+}
+
+static uint64_t vfs_key_hash(const char *k, int is_ud) {
+    uint64_t h = 1469598103934665603ULL ^ (uint64_t)(is_ud ? 0x9Eu : 0x1u);
+    for (; *k; ++k) { h ^= (unsigned char)*k; h *= 1099511628211ULL; }
+    return h ? h : 1u;
+}
+
+/* Returns 1 and fills out (or sets *out_rc = -1) when a still-valid entry exists. */
+static int vfs_lcache_get(const char *key, int is_ud, uint64_t h, char *out, size_t cap, int *out_rc) {
+    int hit = 0;
+    uint32_t gen = __atomic_load_n(&g_vfs_ud_gen, __ATOMIC_ACQUIRE);
+    k32_lock(&g_vfs_lcache_lock);
+    for (uint32_t i = 0; i < VFS_LCACHE_PROBE; ++i) {
+        vfs_lcache_ent_t *e = &g_vfs_lcache[(h + i) & (VFS_LCACHE_SIZE - 1u)];
+        if (!e->used) break;
+        if (e->h != h || e->is_ud != (uint8_t)is_ud || strcmp(e->key, key) != 0) continue;
+        if (e->ud_gen != gen) break;
+        if (e->game_found) {
+            int n = snprintf(out, cap, "%s", e->host);
+            if (n >= 0 && (size_t)n < cap) { *out_rc = 0; hit = 1; }
+        } else {
+            *out_rc = -1; hit = 1;
+        }
+        break;
+    }
+    k32_unlock(&g_vfs_lcache_lock);
+    return hit;
+}
+
+static void vfs_lcache_put(const char *key, int is_ud, uint64_t h, uint32_t gen, const char *host) {
+    char *k = strdup(key);
+    char *hp = host ? strdup(host) : NULL;
+    if (!k || (host && !hp)) { free(k); free(hp); return; }
+    k32_lock(&g_vfs_lcache_lock);
+    vfs_lcache_ent_t *slot = NULL;
+    for (uint32_t i = 0; i < VFS_LCACHE_PROBE; ++i) {
+        vfs_lcache_ent_t *e = &g_vfs_lcache[(h + i) & (VFS_LCACHE_SIZE - 1u)];
+        if (!e->used || (e->h == h && e->is_ud == (uint8_t)is_ud && strcmp(e->key, key) == 0)) { slot = e; break; }
+    }
+    if (!slot) slot = &g_vfs_lcache[h & (VFS_LCACHE_SIZE - 1u)];   /* evict the home slot */
+    free(slot->key);
+    free(slot->host);
+    slot->h = h; slot->ud_gen = gen; slot->used = 1u; slot->is_ud = (uint8_t)is_ud;
+    slot->game_found = host ? 1u : 0u;
+    slot->key = k; slot->host = hp;
+    k32_unlock(&g_vfs_lcache_lock);
+}
+
 int dmc_vfs_resolve_read_path(const char *win_path_utf8, char *out_host_path, size_t out_cap) {
     char rel[1024];
     int is_ud = 0;
     normalize_win_path(win_path_utf8, rel, sizeof(rel), &is_ud);
 
+    if (!rel[0]) {
+        if (is_ud) return -1;
+        snprintf(out_host_path, out_cap, "%s", g_game_dir);
+        return 0;
+    }
+
+    char key[1024];
+    size_t kl = 0;
+    for (; rel[kl] && kl + 1 < sizeof(key); ++kl) key[kl] = (char)tolower((unsigned char)rel[kl]);
+    key[kl] = '\0';
+    uint64_t h = vfs_key_hash(key, is_ud);
+    int rc = -1;
+    if (g_vfs_lcache_lock_init && vfs_lcache_get(key, is_ud, h, out_host_path, out_cap, &rc)) {
+        return rc;
+    }
+    /* Read the generation before probing userDataDir: a concurrent write makes the
+     * entry stale immediately instead of caching a miss that is no longer true. */
+    uint32_t gen = __atomic_load_n(&g_vfs_ud_gen, __ATOMIC_ACQUIRE);
+
     /* Always check writable userDataDir first for configs/logs/saves or explicit userdata paths */
-    if (rel[0]) {
-        if (dmc_resolve_rel_path(g_user_dir, rel, out_host_path, out_cap) == 0) {
-            return 0;
-        }
+    if (dmc_resolve_rel_path(g_user_dir, rel, out_host_path, out_cap) == 0) {
+        return 0;
     }
-    if (!is_ud) {
-        if (!rel[0]) {
-            snprintf(out_host_path, out_cap, "%s", g_game_dir);
-            return 0;
-        }
-        if (dmc_resolve_rel_path(g_game_dir, rel, out_host_path, out_cap) == 0) {
-            return 0;
-        }
+    if (!is_ud && dmc_resolve_rel_path(g_game_dir, rel, out_host_path, out_cap) == 0) {
+        if (g_vfs_lcache_lock_init) vfs_lcache_put(key, is_ud, h, gen, out_host_path);
+        return 0;
     }
+    if (g_vfs_lcache_lock_init) vfs_lcache_put(key, is_ud, h, gen, NULL);
     return -1;
 }
 
@@ -227,6 +334,8 @@ int dmc_vfs_resolve_write_path(const char *win_path_utf8, char *out_host_path, s
     int is_ud = 0;
     normalize_win_path(win_path_utf8, rel, sizeof(rel), &is_ud);
     if (!rel[0]) return -1;
+    /* Any create/rename/delete/mkdir in userDataDir resolves through here first. */
+    dmc_vfs_invalidate_lookup_cache();
     /* AGENTS.md 2.1 & 3.5: ALL writes go strictly inside userDataDir — NEVER mutate game_dir! */
     int n = snprintf(out_host_path, out_cap, "%s/%s", g_user_dir, rel);
     if (n < 0 || (size_t)n >= out_cap) return -1;
@@ -318,11 +427,17 @@ static pthread_mutex_t g_k32_sync_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  g_k32_slot_cv[MAX_K32_HANDLES];
 static pthread_cond_t  g_k32_wmo_cv  = PTHREAD_COND_INITIALIZER;
 static int             g_k32_wmo_waiters = 0;
+/* Threads blocked on g_k32_slot_cv[i], counted under g_k32_sync_mu like the waits
+ * themselves. Bionic's pthread_cond_signal/broadcast always issue a futex_wake
+ * syscall even with no waiter, and UE3 calls SetEvent on every enqueued render
+ * command, so skipping the wake when nobody waits removes most of the game
+ * thread's kernel time without any lost-wakeup risk (same mutex). */
+static int             g_k32_slot_waiters[MAX_K32_HANDLES];
 
 static inline void sync_signal_slot_locked(k32_handle_t *s, int broadcast) {
     if (s) {
         ptrdiff_t idx = s - g_k32_handles;
-        if (idx >= 0 && idx < (ptrdiff_t)MAX_K32_HANDLES) {
+        if (idx >= 0 && idx < (ptrdiff_t)MAX_K32_HANDLES && g_k32_slot_waiters[idx] > 0) {
             if (broadcast) pthread_cond_broadcast(&g_k32_slot_cv[idx]);
             else           pthread_cond_signal(&g_k32_slot_cv[idx]);
         }
@@ -353,6 +468,7 @@ static void k32_tables_init(void) {
 #ifdef DMC_USE_POSIX_SYNC
     for (uint32_t i = 0u; i < MAX_K32_HANDLES; ++i) {
         pthread_cond_init(&g_k32_slot_cv[i], NULL);
+        g_k32_slot_waiters[i] = 0;
     }
     g_k32_wmo_waiters = 0;
 #endif
@@ -951,7 +1067,30 @@ static void k32_InitCS(CPU *c)       { (void)get_or_create_cs(hle_arg(c, 1)); hl
 static void k32_InitCSSpin(CPU *c)   { (void)get_or_create_cs(hle_arg(c, 1)); hle_ret_stdcall(c, 2, 1u); }
 static void k32_SetCSSpin(CPU *c)    { hle_ret_stdcall(c, 2, 0u); }
 static void k32_DeleteCS(CPU *c)     { delete_cs_slot(hle_arg(c, 1)); hle_ret_stdcall(c, 1, 0u); }
-static void k32_EnterCS(CPU *c)      { k32_mutex_t *m = get_or_create_cs(hle_arg(c, 1)); if (m) k32_lock(m); hle_ret_stdcall(c, 1, 0u); }
+/* Win32 critical sections spin before sleeping (UE3/CRT heaps use spin counts of
+ * ~4000). Guest CS mutexes here are PTHREAD_PRIO_INHERIT, whose contended lock and
+ * unlock both enter the kernel (futex_lock_pi / futex_unlock_pi): in simpleperf they
+ * were half of the render thread's syscalls, almost all on UE3's GMalloc lock shared
+ * with the game thread. A bounded spin on trylock (a userspace CAS, no syscall) takes
+ * the lock without a kernel waiter in the common short-hold case, so the owner's
+ * unlock stays on the fast path too. */
+static inline void k32_cs_enter(k32_mutex_t *m) {
+#ifdef _WIN32
+    EnterCriticalSection(m);
+#else
+    if (pthread_mutex_trylock(m) == 0) return;
+    for (int i = 1; i <= 2048; ++i) {
+#if defined(__aarch64__)
+        __asm__ __volatile__("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#endif
+        if ((i & 15) == 0 && pthread_mutex_trylock(m) == 0) return;
+    }
+    pthread_mutex_lock(m);
+#endif
+}
+static void k32_EnterCS(CPU *c)      { k32_mutex_t *m = get_or_create_cs(hle_arg(c, 1)); if (m) k32_cs_enter(m); hle_ret_stdcall(c, 1, 0u); }
 static void k32_LeaveCS(CPU *c)      { k32_mutex_t *m = get_or_create_cs(hle_arg(c, 1)); if (m) k32_unlock(m); hle_ret_stdcall(c, 1, 0u); }
 static void k32_TryEnterCS(CPU *c) {
     k32_mutex_t *m = get_or_create_cs(hle_arg(c, 1));
@@ -990,8 +1129,15 @@ static void k32_SetEvent(CPU *c) {
         SetEvent(s->win_handle);
 #else
         pthread_mutex_lock(&g_k32_sync_mu);
+        /* Already signaled: every waiter that went to sleep since the flag was last
+         * cleared has been woken by the SetEvent that set it (waiters re-check the flag
+         * under this mutex before sleeping), so another wake is a redundant futex
+         * syscall. UE3 calls SetEvent for every enqueued render command, usually
+         * several times before the rendering thread gets to run. The flag is not a
+         * counter, so which waiters end up released is unchanged. */
+        int was_signaled = s->signaled;
         s->signaled = 1;
-        sync_signal_slot_locked(s, s->manual_reset != 0);
+        if (!was_signaled) sync_signal_slot_locked(s, s->manual_reset != 0);
         pthread_mutex_unlock(&g_k32_sync_mu);
 #endif
     }
@@ -1122,6 +1268,46 @@ static void sync_handle_consume_locked(k32_handle_t *s, uint32_t expected_gen, u
 }
 #endif
 
+#ifdef __ANDROID__
+/* ---- [PERF] blocked-wait accounting: ns each OS thread spent asleep inside
+ * WaitForSingle/MultipleObjects, read (and reset) by the jni_bridge telemetry thread. */
+#define K32_WAIT_ACCT_SLOTS 256u
+typedef struct { int tid; int pad; uint64_t ns; } k32_wait_acct_t;
+static k32_wait_acct_t g_k32_wait_acct[K32_WAIT_ACCT_SLOTS];
+
+static k32_wait_acct_t *k32_wait_acct_slot(int tid, int create) {
+    uint32_t h = ((uint32_t)tid * 2654435761u) >> 24;
+    for (uint32_t i = 0u; i < K32_WAIT_ACCT_SLOTS; ++i) {
+        k32_wait_acct_t *e = &g_k32_wait_acct[(h + i) & (K32_WAIT_ACCT_SLOTS - 1u)];
+        int cur = __atomic_load_n(&e->tid, __ATOMIC_ACQUIRE);
+        if (cur == tid) return e;
+        if (cur == 0) {
+            if (!create) return NULL;
+            int expect = 0;
+            if (__atomic_compare_exchange_n(&e->tid, &expect, tid, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) ||
+                expect == tid) {
+                return e;
+            }
+        }
+    }
+    return NULL;
+}
+static uint64_t k32_mono_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+static void k32_wait_acct_add(uint64_t ns) {
+    k32_wait_acct_t *e = k32_wait_acct_slot((int)gettid(), 1);
+    if (e) __atomic_add_fetch(&e->ns, ns, __ATOMIC_RELAXED);
+}
+uint64_t dmc_k32_take_wait_ns(int tid);
+uint64_t dmc_k32_take_wait_ns(int tid) {
+    k32_wait_acct_t *e = k32_wait_acct_slot(tid, 0);
+    return e ? __atomic_exchange_n(&e->ns, 0ull, __ATOMIC_RELAXED) : 0ull;
+}
+#endif
+
 static uint32_t wait_multiple_impl(uint32_t cnt, const uint32_t *handles, int wait_all,
                                    uint32_t ms, int alertable, uint32_t my_tid) {
     if (cnt == 0u || !handles) return 0xFFFFFFFFu; /* WAIT_FAILED */
@@ -1161,14 +1347,17 @@ static uint32_t wait_multiple_impl(uint32_t cnt, const uint32_t *handles, int wa
     }
     pthread_cond_t *wait_cv = &g_k32_wmo_cv;
     int is_wmo = 1;
+    ptrdiff_t wait_idx = -1;
     if (cnt == 1u && slots[0]) {
         ptrdiff_t idx = slots[0] - g_k32_handles;
         if (idx >= 0 && idx < (ptrdiff_t)MAX_K32_HANDLES) {
             wait_cv = &g_k32_slot_cv[idx];
             is_wmo = 0;
+            wait_idx = idx;
         }
     }
     if (is_wmo) g_k32_wmo_waiters++;
+    else        g_k32_slot_waiters[wait_idx]++;
     uint32_t result = 0x102u; /* WAIT_TIMEOUT */
     for (;;) {
         if (!wait_all) {
@@ -1201,11 +1390,18 @@ static uint32_t wait_multiple_impl(uint32_t cnt, const uint32_t *handles, int wa
             }
         }
         if (ms == 0u) { result = 0x102u; break; }
+#ifdef __ANDROID__
+        uint64_t w0 = k32_mono_ns();
+#endif
         int rc = has_timeout ? pthread_cond_timedwait(wait_cv, &g_k32_sync_mu, &ts)
                              : pthread_cond_wait(wait_cv, &g_k32_sync_mu);
+#ifdef __ANDROID__
+        k32_wait_acct_add(k32_mono_ns() - w0);
+#endif
         if (rc == ETIMEDOUT) { result = 0x102u; break; }
     }
     if (is_wmo) g_k32_wmo_waiters--;
+    else        g_k32_slot_waiters[wait_idx]--;
     pthread_mutex_unlock(&g_k32_sync_mu);
     return result;
 #endif
@@ -1233,11 +1429,40 @@ static void k32_WaitForMultipleObjectsEx(CPU *c) {
     for (uint32_t i = 0; i < cnt; ++i) handles[i] = rd32(arr + i * 4u);
     hle_ret_stdcall(c, 5, wait_multiple_impl(cnt, handles, wait_all != 0u, ms, alert != 0u, FS_RD32(c, DMC_TEB_OFF_TID)));
 }
+#if !defined(_WIN32) || defined(DMC_USE_POSIX_SYNC)
+/* Win32 Sleep(0)/SwitchToThread hand the core to another ready thread, but Linux
+ * sched_yield() returns at once when nothing else is queued on that core, so guest
+ * spin-wait loops (PhysX/NTJobCode workers, engine fences) keep a big core 100% busy
+ * and starve the job/DXVK threads. After a long run of back-to-back yields from the
+ * same thread, back off with a short real sleep; isolated yields stay sched_yield(). */
+#define K32_YIELD_SPIN_LIMIT 256u
+static void k32_yield_adaptive(void) {
+    static __thread uint32_t t_streak;
+    static __thread uint64_t t_last_exit_ns;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t now = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+    if (t_last_exit_ns != 0u && now - t_last_exit_ns < 200000ull) {
+        if (t_streak < 0xFFFFFFFFu) t_streak++;
+    } else {
+        t_streak = 0u;
+    }
+    if (t_streak < K32_YIELD_SPIN_LIMIT) {
+        sched_yield();
+    } else {
+        struct timespec d = { 0, 50000L }; /* 50 us */
+        nanosleep(&d, NULL);
+    }
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    t_last_exit_ns = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+#endif
+
 static void k32_SwitchToThread(CPU *c) {
 #ifndef DMC_USE_POSIX_SYNC
     hle_ret_stdcall(c, 0, SwitchToThread() ? 1u : 0u);
 #else
-    sched_yield();
+    k32_yield_adaptive();
     hle_ret_stdcall(c, 0, 1u);
 #endif
 }
@@ -1290,6 +1515,13 @@ static void *k32_thread_proc(void *lp) {
     volatile uint32_t slot_gen = tb->slot_gen;
     dmc_thread_ctx_t *volatile tctx = tb->tctx;
     free(tb);
+#ifndef _WIN32
+    {   /* Host thread name = guest entry VA until UE3's SetThreadName renames it */
+        char tn[16];
+        snprintf(tn, sizeof(tn), "g%08X", (unsigned)start_va);
+        (void)pthread_setname_np(pthread_self(), tn);
+    }
+#endif
 
 #ifdef DMC_USE_POSIX_SYNC
     {
@@ -1303,8 +1535,11 @@ static void *k32_thread_proc(void *lp) {
             slot->os_tid = (int)gettid();
         }
 #endif
+        int *wcount = (scv == &g_k32_wmo_cv) ? &g_k32_wmo_waiters : &g_k32_slot_waiters[sidx];
         while (slot->in_use && slot->kind == HND_THREAD && slot->gen == slot_gen && slot->suspended) {
+            (*wcount)++;
             pthread_cond_wait(scv, &g_k32_sync_mu);
+            (*wcount)--;
         }
         if (slot->in_use && slot->kind == HND_THREAD && slot->gen == slot_gen && slot->thread_prio_set) {
             has_prio = 1;
@@ -1887,7 +2122,7 @@ static void k32_Sleep(CPU *c) {
 #ifdef _WIN32
     Sleep(ms > 50u ? 50u : ms);
 #else
-    if (ms == 0u) sched_yield(); else usleep((ms > 50u ? 50u : ms) * 1000u);
+    if (ms == 0u) k32_yield_adaptive(); else usleep((ms > 50u ? 50u : ms) * 1000u);
 #endif
     hle_ret_stdcall(c, 1, 0u);
 }
@@ -1896,7 +2131,7 @@ static void k32_SleepEx(CPU *c) {
 #ifdef _WIN32
     Sleep(ms > 50u ? 50u : ms);
 #else
-    if (ms == 0u) sched_yield(); else usleep((ms > 50u ? 50u : ms) * 1000u);
+    if (ms == 0u) k32_yield_adaptive(); else usleep((ms > 50u ? 50u : ms) * 1000u);
 #endif
     hle_ret_stdcall(c, 2, 0u);
 }
@@ -2168,6 +2403,22 @@ static void k32_RaiseException(CPU *c) {
             if (name_va >= 0x10000u && name_va < DMC_ARENA_SIZE - 64u) {
                 dmc_hle_log("THREAD", "SetThreadName(tid=0x%X, name='%s')",
                             tid, (const char *)guest_ptr(name_va));
+#ifndef _WIN32
+                /* Mirror the guest name onto the host thread (15 printable chars max) so
+                 * per-thread CPU telemetry, logcat and simpleperf can tell UE3 threads apart. */
+                dmc_thread_ctx_t *self = dmc_thread_current();
+                if (tid == 0xFFFFFFFFu || (self && self->tid == tid)) {
+                    char tn[16];
+                    size_t n = 0;
+                    const uint8_t *src = (const uint8_t *)guest_ptr(name_va);
+                    while (n < sizeof(tn) - 1u && src[n] >= 0x20u && src[n] < 0x7Fu) {
+                        tn[n] = (char)src[n];
+                        n++;
+                    }
+                    tn[n] = '\0';
+                    if (n > 0) (void)pthread_setname_np(pthread_self(), tn);
+                }
+#endif
             }
         }
         hle_ret_stdcall(c, 4, 0u);

@@ -3,6 +3,7 @@ package org.dmcrecomp.port;
 import android.Manifest;
 import android.app.Activity;
 import android.app.ActivityManager;
+import android.content.ClipData;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.ActivityInfo;
@@ -35,11 +36,14 @@ import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.ImageView;
 import android.widget.ProgressBar;
+import android.widget.SeekBar;
 import android.widget.Spinner;
 import android.widget.TextView;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Calendar;
+import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -64,10 +68,15 @@ public class LauncherActivity extends Activity
     private static final String KEY_FPS_IDX    = "fps_idx";
     private static final String KEY_SKIP_MOVIE = "skip_movies";
     private static final String KEY_TOGGLE_ST  = "toggle_stances";
+    private static final String KEY_CAM_SENS   = "camera_sens_x10";   /* 3..30 = 0.3x..3.0x */
+    private static final String KEY_VK_DRIVER  = "vulkan_driver_id";
+    private static final int    CAM_SENS_MIN_X10 = 3;
+    private static final int    CAM_SENS_DEF_X10 = 10;
 
     private static final int REQ_PICK_GAME_DIR    = 2001;
     private static final int REQ_STORAGE_PERM     = 2002;
     private static final int REQ_MANAGE_ALL_FILES = 2003;
+    private static final int REQ_PICK_DRIVER_ZIP  = 2004;
 
     private static final int[] FPS_CAP_VALUES = new int[] { 60, 30, 0 };
 
@@ -126,8 +135,15 @@ public class LauncherActivity extends Activity
     private TextView txtViewportInfo;
     private Spinner spnGraphicsPreset;
     private Spinner spnFpsCap;
+    private Spinner spnVulkanDriver;
+    private Button btnAddDriver;
+    private Button btnRemoveDriver;
+    private TextView txtDriverStatus;
+    private TextView chipVulkan;
     private CheckBox chkSkipMovies;
     private CheckBox chkToggleStances;
+    private SeekBar seekCameraSens;
+    private TextView txtCameraSensValue;
     private TextView[] dlcBadges;
     private ImageView imgGameLogo;
     private ImageView imgLogoWatermark;
@@ -140,6 +156,12 @@ public class LauncherActivity extends Activity
     private boolean gameDirValid;
     private boolean launchBusy;
     private boolean gameplayActive;
+
+    private final boolean isAdrenoDevice = VulkanDriverManager.isAdrenoDevice();
+    private List<VulkanDriverManager.DriverEntry> driverEntries = new ArrayList<>();
+    private String selectedDriverId = VulkanDriverManager.ID_BUNDLED_TURNIP;
+    private boolean driverImportBusy = false;
+    private boolean suppressDriverSpinnerEvent = false;
 
     private int panelWidth    = 1280;
     private int panelHeight   = 720;
@@ -268,8 +290,27 @@ public class LauncherActivity extends Activity
         txtViewportInfo     = findViewById(R.id.txtViewportInfo);
         spnGraphicsPreset   = findViewById(R.id.spnGraphicsPreset);
         spnFpsCap           = findViewById(R.id.spnFpsCap);
+        spnVulkanDriver     = findViewById(R.id.spnVulkanDriver);
+        btnAddDriver        = findViewById(R.id.btnAddDriver);
+        btnRemoveDriver     = findViewById(R.id.btnRemoveDriver);
+        txtDriverStatus     = findViewById(R.id.txtDriverStatus);
+        chipVulkan          = findViewById(R.id.chipVulkan);
         chkSkipMovies       = findViewById(R.id.chkSkipMovies);
         chkToggleStances    = findViewById(R.id.chkToggleStances);
+        seekCameraSens      = findViewById(R.id.seekCameraSens);
+        txtCameraSensValue  = findViewById(R.id.txtCameraSensValue);
+        seekCameraSens.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar sb, int progress, boolean fromUser) {
+                updateCameraSensLabel();
+            }
+            @Override
+            public void onStartTrackingTouch(SeekBar sb) { }
+            @Override
+            public void onStopTrackingTouch(SeekBar sb) {
+                savePreferences();
+            }
+        });
         imgGameLogo         = findViewById(R.id.imgGameLogo);
         imgLogoWatermark    = findViewById(R.id.imgLogoWatermark);
         txtDeviceInfo       = findViewById(R.id.txtDeviceInfo);
@@ -310,10 +351,28 @@ public class LauncherActivity extends Activity
                 new String[] { "60 FPS (Recommended)", "30 FPS (Battery)", "Uncapped" });
         spnFpsCap.setAdapter(fpsAdapter);
 
+        spnVulkanDriver.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override
+            public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
+                if (suppressDriverSpinnerEvent) return;
+                if (position >= 0 && position < driverEntries.size()) {
+                    VulkanDriverManager.DriverEntry entry = driverEntries.get(position);
+                    if (entry.id.equals(selectedDriverId)) return;
+                    selectedDriverId = entry.id;
+                    savePreferences();
+                    updateDriverUiState(null, false);
+                }
+            }
+            @Override
+            public void onNothingSelected(AdapterView<?> parent) {}
+        });
+
         vulkanSurfaceView.getHolder().addCallback(this);
 
         btnGrantStorage.setOnClickListener(v -> requestStorageAccess());
         btnSelectGameDir.setOnClickListener(v -> openGameDirPicker());
+        btnAddDriver.setOnClickListener(v -> openDriverZipPicker());
+        btnRemoveDriver.setOnClickListener(v -> removeSelectedCustomDriver());
         btnStart.setOnClickListener(v -> startEngineLaunch());
     }
 
@@ -406,7 +465,14 @@ public class LauncherActivity extends Activity
         spnFpsCap.setSelection(Math.max(0, Math.min(2, prefs.getInt(KEY_FPS_IDX, 0))));
         chkSkipMovies.setChecked(prefs.getBoolean(KEY_SKIP_MOVIE, true));
         chkToggleStances.setChecked(prefs.getBoolean(KEY_TOGGLE_ST, true));
+        int sensX10 = Math.max(CAM_SENS_MIN_X10, Math.min(CAM_SENS_MIN_X10 + seekCameraSens.getMax(),
+                prefs.getInt(KEY_CAM_SENS, CAM_SENS_DEF_X10)));
+        seekCameraSens.setProgress(sensX10 - CAM_SENS_MIN_X10);
+        updateCameraSensLabel();
         updateViewportLabel();
+
+        selectedDriverId = prefs.getString(KEY_VK_DRIVER, VulkanDriverManager.ID_BUNDLED_TURNIP);
+        reloadDriverList(selectedDriverId, null, false);
 
         String savedDir = prefs.getString(KEY_GAME_DIR, null);
         if (savedDir != null && !savedDir.isEmpty()) {
@@ -423,7 +489,19 @@ public class LauncherActivity extends Activity
         ed.putInt(KEY_FPS_IDX, spnFpsCap.getSelectedItemPosition());
         ed.putBoolean(KEY_SKIP_MOVIE, chkSkipMovies.isChecked());
         ed.putBoolean(KEY_TOGGLE_ST, chkToggleStances.isChecked());
+        ed.putInt(KEY_CAM_SENS, cameraSensX10());
+        ed.putString(KEY_VK_DRIVER, selectedDriverId);
         ed.apply();
+    }
+
+    private int cameraSensX10() {
+        return CAM_SENS_MIN_X10 + (seekCameraSens != null ? seekCameraSens.getProgress() : CAM_SENS_DEF_X10 - CAM_SENS_MIN_X10);
+    }
+
+    private void updateCameraSensLabel() {
+        if (txtCameraSensValue == null) return;
+        int v = cameraSensX10();
+        txtCameraSensValue.setText(getString(R.string.camera_sens_value, v / 10, v % 10));
     }
 
     private boolean hasFullStorageAccess() {
@@ -461,6 +539,166 @@ public class LauncherActivity extends Activity
         startActivityForResult(intent, REQ_PICK_GAME_DIR);
     }
 
+    private void openDriverZipPicker() {
+        if (launchBusy || driverImportBusy) return;
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("*/*");
+        intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        startActivityForResult(intent, REQ_PICK_DRIVER_ZIP);
+    }
+
+    private VulkanDriverManager.DriverEntry getSelectedDriver() {
+        if (driverEntries.isEmpty()) {
+            driverEntries = VulkanDriverManager.listDrivers(this);
+        }
+        return VulkanDriverManager.findById(driverEntries, selectedDriverId);
+    }
+
+    private void reloadDriverList(String selectId, String overrideStatus, boolean isError) {
+        driverEntries = VulkanDriverManager.listDrivers(this);
+        VulkanDriverManager.DriverEntry chosen = VulkanDriverManager.findById(driverEntries, selectId);
+        selectedDriverId = chosen.id;
+
+        List<String> labels = new ArrayList<>(driverEntries.size());
+        int chosenIdx = 0;
+        for (int i = 0; i < driverEntries.size(); ++i) {
+            VulkanDriverManager.DriverEntry e = driverEntries.get(i);
+            labels.add(e.dropdownLabel());
+            if (e.id.equals(chosen.id)) {
+                chosenIdx = i;
+            }
+        }
+
+        suppressDriverSpinnerEvent = true;
+        ArrayAdapter<String> adapter = new ArrayAdapter<>(
+                this,
+                android.R.layout.simple_spinner_dropdown_item,
+                labels);
+        spnVulkanDriver.setAdapter(adapter);
+        spnVulkanDriver.setSelection(chosenIdx, false);
+        suppressDriverSpinnerEvent = false;
+
+        updateDriverUiState(overrideStatus, isError);
+    }
+
+    private void updateDriverUiState(String overrideStatus, boolean isError) {
+        VulkanDriverManager.DriverEntry active = getSelectedDriver();
+        boolean controlsEnabled = !launchBusy && !driverImportBusy;
+        if (spnVulkanDriver != null) spnVulkanDriver.setEnabled(controlsEnabled);
+        if (btnAddDriver != null)    btnAddDriver.setEnabled(controlsEnabled);
+        if (btnRemoveDriver != null) {
+            boolean canRemove = controlsEnabled && active.isCustom();
+            btnRemoveDriver.setEnabled(canRemove);
+            btnRemoveDriver.setAlpha(canRemove ? 1.0f : 0.4f);
+        }
+        if (chipVulkan != null) {
+            if (active.mode == NativeEngineBridge.VK_DRIVER_SYSTEM) {
+                chipVulkan.setText(R.string.chip_vulkan_system);
+            } else if (active.isCustom()) {
+                chipVulkan.setText(R.string.chip_vulkan_custom);
+            } else {
+                chipVulkan.setText(R.string.chip_vulkan);
+            }
+        }
+        if (txtDriverStatus != null) {
+            if (overrideStatus != null && !overrideStatus.isEmpty()) {
+                txtDriverStatus.setText(overrideStatus);
+                txtDriverStatus.setTextColor(getColor(isError ? R.color.status_err : R.color.status_ok));
+            } else {
+                txtDriverStatus.setText(active.detailText(isAdrenoDevice));
+                int color = (active.isCustom() && isAdrenoDevice)
+                        ? R.color.status_ok
+                        : ((!isAdrenoDevice && active.isCustom()) ? R.color.status_warn : R.color.text_secondary);
+                txtDriverStatus.setTextColor(getColor(color));
+            }
+        }
+    }
+
+    private void importDriverZipsAsync(final List<Uri> uris) {
+        if (uris == null || uris.isEmpty()) return;
+        driverImportBusy = true;
+        refreshStartButtonState();
+        updateDriverUiState(null, false);
+        txtDriverStatus.setText(R.string.status_importing_driver);
+        txtDriverStatus.setTextColor(getColor(R.color.status_warn));
+
+        ioExecutor.execute(() -> {
+            VulkanDriverManager.DriverEntry lastImported = null;
+            int okCount = 0;
+            String lastError = null;
+
+            for (Uri uri : uris) {
+                try {
+                    lastImported = VulkanDriverManager.importFromUri(LauncherActivity.this, uri);
+                    okCount++;
+                } catch (IOException e) {
+                    lastError = e.getMessage();
+                }
+            }
+
+            final VulkanDriverManager.DriverEntry finalImported = lastImported;
+            final int finalOkCount = okCount;
+            final String finalError = lastError;
+
+            runOnUiThread(() -> {
+                driverImportBusy = false;
+                if (finalImported != null) {
+                    selectedDriverId = finalImported.id;
+                    savePreferences();
+                    String msg;
+                    if (finalOkCount == 1 && finalError == null) {
+                        msg = "Imported & selected: " + finalImported.dropdownLabel()
+                                + " (" + finalImported.libraryName + ")";
+                    } else if (finalError == null) {
+                        msg = String.format(Locale.US,
+                                "Imported %d drivers • Active: %s (%s)",
+                                finalOkCount, finalImported.dropdownLabel(), finalImported.libraryName);
+                    } else {
+                        msg = String.format(Locale.US,
+                                "Imported %d driver(s), some failed (%s) • Active: %s",
+                                finalOkCount, finalError, finalImported.dropdownLabel());
+                    }
+                    reloadDriverList(finalImported.id, msg, false);
+                } else {
+                    String err = (finalError != null && !finalError.isEmpty())
+                            ? ("Import failed: " + finalError)
+                            : "Import failed: invalid driver .zip";
+                    reloadDriverList(selectedDriverId, err, true);
+                }
+                refreshStartButtonState();
+            });
+        });
+    }
+
+    private void removeSelectedCustomDriver() {
+        if (launchBusy || driverImportBusy) return;
+        VulkanDriverManager.DriverEntry active = getSelectedDriver();
+        if (!active.isCustom()) return;
+        final String targetId = active.id;
+        final String targetName = active.dropdownLabel();
+
+        driverImportBusy = true;
+        refreshStartButtonState();
+        updateDriverUiState(null, false);
+
+        ioExecutor.execute(() -> {
+            final boolean removed = VulkanDriverManager.removeCustomDriver(LauncherActivity.this, targetId);
+            runOnUiThread(() -> {
+                driverImportBusy = false;
+                if (removed) {
+                    selectedDriverId = VulkanDriverManager.ID_BUNDLED_TURNIP;
+                    savePreferences();
+                    reloadDriverList(selectedDriverId, "Removed driver: " + targetName, false);
+                } else {
+                    reloadDriverList(selectedDriverId, "Failed to remove driver", true);
+                }
+                refreshStartButtonState();
+            });
+        });
+    }
+
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
@@ -479,6 +717,20 @@ public class LauncherActivity extends Activity
                 return;
             }
             validateGameDirAsync(resolved);
+        } else if (requestCode == REQ_PICK_DRIVER_ZIP && resultCode == RESULT_OK && data != null) {
+            List<Uri> uris = new ArrayList<>();
+            ClipData clip = data.getClipData();
+            if (clip != null && clip.getItemCount() > 0) {
+                for (int i = 0; i < clip.getItemCount(); ++i) {
+                    Uri u = clip.getItemAt(i).getUri();
+                    if (u != null) uris.add(u);
+                }
+            } else if (data.getData() != null) {
+                uris.add(data.getData());
+            }
+            if (!uris.isEmpty()) {
+                importDriverZipsAsync(uris);
+            }
         }
     }
 
@@ -555,10 +807,18 @@ public class LauncherActivity extends Activity
     }
 
     private void refreshStartButtonState() {
-        btnStart.setEnabled(gameDirValid && !launchBusy);
-        btnSelectGameDir.setEnabled(!launchBusy);
-        spnGraphicsPreset.setEnabled(!launchBusy);
-        spnFpsCap.setEnabled(!launchBusy);
+        boolean busy = launchBusy || driverImportBusy;
+        btnStart.setEnabled(gameDirValid && !busy);
+        btnSelectGameDir.setEnabled(!busy);
+        spnGraphicsPreset.setEnabled(!busy);
+        spnFpsCap.setEnabled(!busy);
+        if (spnVulkanDriver != null) spnVulkanDriver.setEnabled(!busy);
+        if (btnAddDriver != null)    btnAddDriver.setEnabled(!busy);
+        if (btnRemoveDriver != null) {
+            boolean canRemove = !busy && getSelectedDriver().isCustom();
+            btnRemoveDriver.setEnabled(canRemove);
+            btnRemoveDriver.setAlpha(canRemove ? 1.0f : 0.4f);
+        }
         if (!launchBusy) {
             btnStart.setText(R.string.btn_start);
             launchProgress.setVisibility(View.GONE);
@@ -625,6 +885,7 @@ public class LauncherActivity extends Activity
         boolean toggleStance = chkToggleStances.isChecked();
 
         touchGamepadOverlay.setAngelDemonToggleMode(toggleStance);
+        touchGamepadOverlay.setCameraSensitivity(cameraSensX10() / 10.0f);
 
         /* Match Android SurfaceHolder fixed buffer resolution to the selected preset
          * so DXVK Vulkan swapchain == D3D9 backbuffer (1:1 m_fsCopy) and Android's
@@ -642,6 +903,7 @@ public class LauncherActivity extends Activity
         launchProgress.setProgress(5);
         launchProgress.setVisibility(View.VISIBLE);
 
+        VulkanDriverManager.DriverEntry activeDriver = getSelectedDriver();
         String res = NativeEngineBridge.nativeStartEngine(
                 engineBridge,
                 selectedGameDir,
@@ -651,7 +913,10 @@ public class LauncherActivity extends Activity
                 skipMovies,
                 toggleStance,
                 panelWidth,
-                panelHeight);
+                panelHeight,
+                activeDriver.mode,
+                activeDriver.driverDir,
+                activeDriver.libraryName);
 
         if (res == null || !res.startsWith("OK|")) {
             String err = (res != null && res.contains("|")) ? res.substring(res.indexOf('|') + 1) : "Launch failed";

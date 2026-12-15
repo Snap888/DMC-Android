@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 13+ Game Mode: the app is a game (manifest appCategory="game"), offers the
+     Performance / Battery modes to the system Game Dashboard, and opts out of system
+     interventions that would resize or re-pace the Vulkan swapchain behind our back. -->
+<game-mode-config xmlns:android="http://schemas.android.com/apk/res/android"
+    android:supportsPerformanceGameMode="true"
+    android:supportsBatteryGameMode="true"
+    android:allowGameDownscaling="false"
+    android:allowGameFpsOverride="false" />

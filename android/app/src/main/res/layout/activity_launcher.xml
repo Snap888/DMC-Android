@@ -145,6 +145,7 @@
                         android:text="@string/chip_arch" />
 
                     <TextView
+                        android:id="@+id/chipVulkan"
                         style="@style/LauncherChip"
                         android:layout_marginStart="6dp"
                         android:text="@string/chip_vulkan" />
@@ -313,6 +314,74 @@
                         android:textSize="11sp" />
                 </LinearLayout>
 
+                <!-- ===================== GPU DRIVER (VULKAN) ===================== -->
+                <LinearLayout style="@style/LauncherSection">
+
+                    <TextView
+                        style="@style/LauncherSectionTitle"
+                        android:text="@string/section_driver" />
+
+                    <TextView
+                        style="@style/LauncherFieldLabel"
+                        android:text="@string/label_vulkan_driver" />
+
+                    <Spinner
+                        android:id="@+id/spnVulkanDriver"
+                        android:layout_width="match_parent"
+                        android:layout_height="44dp"
+                        android:background="@drawable/bg_button_secondary"
+                        android:popupBackground="@color/bg_panel" />
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="10dp"
+                        android:orientation="horizontal">
+
+                        <Button
+                            android:id="@+id/btnAddDriver"
+                            android:layout_width="0dp"
+                            android:layout_height="42dp"
+                            android:layout_weight="1"
+                            android:background="@drawable/bg_button_secondary"
+                            android:text="@string/btn_add_driver"
+                            android:textAllCaps="false"
+                            android:textColor="@color/text_primary"
+                            android:textSize="13sp"
+                            android:textStyle="bold" />
+
+                        <Button
+                            android:id="@+id/btnRemoveDriver"
+                            android:layout_width="wrap_content"
+                            android:layout_height="42dp"
+                            android:layout_marginStart="8dp"
+                            android:background="@drawable/bg_button_secondary"
+                            android:enabled="false"
+                            android:paddingStart="14dp"
+                            android:paddingEnd="14dp"
+                            android:text="@string/btn_remove_driver"
+                            android:textAllCaps="false"
+                            android:textColor="@color/status_err"
+                            android:textSize="13sp" />
+                    </LinearLayout>
+
+                    <TextView
+                        android:id="@+id/txtDriverStatus"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:textColor="@color/text_secondary"
+                        android:textSize="11sp" />
+
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="4dp"
+                        android:text="@string/hint_custom_driver"
+                        android:textColor="@color/text_secondary"
+                        android:textSize="10sp" />
+                </LinearLayout>
+
                 <!-- ===================== CONTROLS ===================== -->
                 <LinearLayout style="@style/LauncherSection">
 
@@ -339,6 +408,47 @@
                         android:text="@string/chk_toggle_stances"
                         android:textColor="@color/text_primary"
                         android:textSize="13sp" />
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal">
+
+                        <TextView
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:text="@string/camera_sens_label"
+                            android:textColor="@color/text_primary"
+                            android:textSize="13sp" />
+
+                        <TextView
+                            android:id="@+id/txtCameraSensValue"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:textColor="@color/accent_crimson"
+                            android:textSize="13sp"
+                            android:textStyle="bold" />
+                    </LinearLayout>
+
+                    <SeekBar
+                        android:id="@+id/seekCameraSens"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:max="27"
+                        android:minHeight="40dp"
+                        android:progress="7"
+                        android:progressTint="@color/accent_crimson"
+                        android:thumbTint="@color/accent_crimson" />
+
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="@string/camera_sens_hint"
+                        android:textColor="@color/text_secondary"
+                        android:textSize="11sp" />
 
                     <TextView
                         android:id="@+id/txtGamepadStatus"

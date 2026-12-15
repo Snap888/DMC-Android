@@ -41,9 +41,15 @@ void dmc_d3d9_set_native_window(void *native_win, int width, int height);
 /* Configure preset internal render resolution (DXVK blitter upscales to surface) */
 void dmc_d3d9_set_render_size(int width, int height);
 
+/* Vulkan driver selection modes (Android arm64-v8a / libadrenotools) */
+#define DMC_VK_DRIVER_BUNDLED_TURNIP 0  /* Bundled Mesa Turnip on Adreno, auto-fallback to system */
+#define DMC_VK_DRIVER_SYSTEM         1  /* Force system /system/lib64/libvulkan.so (skip adrenotools) */
+#define DMC_VK_DRIVER_CUSTOM         2  /* User-imported Adrenotools .zip extracted to app-private dir */
+
 /* Configure DXVK state cache path & optional custom Turnip/Vulkan driver path */
 void dmc_d3d9_set_cache_dir(const char *cache_dir);
 void dmc_d3d9_set_vulkan_driver(const char *driver_so_path);
+void dmc_d3d9_set_vulkan_driver_mode(int mode, const char *custom_dir, const char *custom_so_name);
 
 /* Optional host bring-up hook: stop cleanly after N Present() frames (0 = run forever) */
 void dmc_d3d9_set_stop_after_presents(uint32_t max_presents, const char *capture_bmp_path);
@@ -56,6 +62,12 @@ void dmc_d3d9_set_first_present_cb(void (*cb)(void));
 
 /* Read live telemetry */
 void dmc_d3d9_get_stats(dmc_d3d9_stats_t *out);
+
+/* Wall time spent inside native IDirect3DDevice9::Present since the previous call
+ * (sum / max in microseconds, number of Presents); resets the counters. */
+void dmc_d3d9_take_present_timing(uint64_t *total_us, uint32_t *max_us, uint32_t *count);
+/* [PERF] microseconds the guest spent re-polling not-ready queries (GPU wait) + S_FALSE polls; resets. */
+void dmc_d3d9_take_query_wait(uint64_t *wait_us, uint32_t *polls);
 
 /* Clean shutdown & backend unload */
 void dmc_d3d9_shutdown(void);

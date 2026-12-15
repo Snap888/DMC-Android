@@ -53,6 +53,11 @@ public class NativeEngineBridge {
 
     public static native String nativeValidateGameDir(String gameDir);
 
+    /** Vulkan driver selection modes matching shims/d3d9_dxvk_bridge.h */
+    public static final int VK_DRIVER_BUNDLED_TURNIP = 0;
+    public static final int VK_DRIVER_SYSTEM         = 1;
+    public static final int VK_DRIVER_CUSTOM         = 2;
+
     public static native String nativeStartEngine(
             NativeEngineBridge bridge,
             String gameDir,
@@ -62,7 +67,10 @@ public class NativeEngineBridge {
             boolean skipMovies,
             boolean angelDemonToggle,
             int surfaceWidth,
-            int surfaceHeight);
+            int surfaceHeight,
+            int vulkanDriverMode,
+            String customDriverDir,
+            String customDriverLib);
 
     public static native void nativeOnSurfaceCreated(Surface surface, int width, int height);
     public static native void nativeOnSurfaceChanged(int width, int height);

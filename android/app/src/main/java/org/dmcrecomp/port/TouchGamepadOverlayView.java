@@ -305,7 +305,16 @@ public class TouchGamepadOverlayView extends View {
 
     private int cameraPointerId = -1;
     private float lastCamX, lastCamY;
+    private long lastCamT;
+    private float camVelX, camVelY;       /* smoothed finger velocity, dp per ms */
     private int camRX, camRY;
+    private float camSensitivity = 1.0f;  /* Bound to Launcher slider (0.3x .. 3.0x) */
+
+    /* Right-stick output just above XInput's right-thumb deadzone (8689), so even a slow
+     * swipe turns the camera; full deflection at CAM_FULL_VEL_DPMS x sensitivity. */
+    private static final float CAM_DEADZONE_OFFSET = 9000.0f;
+    private static final float CAM_FULL_VEL_DPMS   = 0.8f;
+    private static final float CAM_MIN_VEL_DPMS    = 0.012f;
 
     /* Smart Chord Sequencer state */
     private boolean comboFlowGraceEnabled = true; /* Bound to Launcher checkbox */
@@ -521,6 +530,20 @@ public class TouchGamepadOverlayView extends View {
      * Controls whether 1-tap Angel/Demon attacks keep a brief (~400 ms) combo flow window
      * after finger lift so chained hits, Angel Boost (Dodge), and Stance Heavy (B) flow naturally.
      */
+    /** Camera swipe sensitivity multiplier from the launcher (clamped to 0.3x .. 3.0x). */
+    public void setCameraSensitivity(float sensitivity) {
+        if (Float.isNaN(sensitivity)) sensitivity = 1.0f;
+        camSensitivity = Math.max(0.3f, Math.min(3.0f, sensitivity));
+    }
+
+    private int camStickFromVelocity(float velDpMs) {
+        float a = Math.abs(velDpMs) * camSensitivity;
+        if (a < CAM_MIN_VEL_DPMS) return 0;
+        float t = Math.min(1.0f, a / CAM_FULL_VEL_DPMS);
+        int mag = Math.round(CAM_DEADZONE_OFFSET + (32767.0f - CAM_DEADZONE_OFFSET) * t);
+        return clampStick(velDpMs < 0 ? -mag : mag);
+    }
+
     public void setAngelDemonToggleMode(boolean comboFlowEnabled) {
         this.comboFlowGraceEnabled = comboFlowEnabled;
         if (!comboFlowEnabled) {
@@ -1285,6 +1308,9 @@ public class TouchGamepadOverlayView extends View {
                     cameraPointerId = pid;
                     lastCamX = x;
                     lastCamY = y;
+                    lastCamT = event.getEventTime();
+                    camVelX = 0.0f;
+                    camVelY = 0.0f;
                 }
                 pushXInput();
                 if (needsDraw) {
@@ -1303,12 +1329,20 @@ public class TouchGamepadOverlayView extends View {
                         updateStick(x, y);
                         stickMoved = true;
                     } else if (mpid == cameraPointerId) {
-                        float dx = (x - lastCamX) * 650.0f;
-                        float dy = (lastCamY - y) * 650.0f;
+                        /* Velocity-based look: independent of touch sample rate and screen
+                         * density (the old per-event pixel delta stayed under the deadzone). */
+                        long t = event.getEventTime();
+                        float dtMs = Math.max(4.0f, (float) (t - lastCamT));
+                        float pxPerDp = dp > 0.1f ? dp : 1.0f;
+                        float vx = (x - lastCamX) / pxPerDp / dtMs;
+                        float vy = (lastCamY - y) / pxPerDp / dtMs;
                         lastCamX = x;
                         lastCamY = y;
-                        camRX = clampStick(Math.round(dx));
-                        camRY = clampStick(Math.round(dy));
+                        lastCamT = t;
+                        camVelX = camVelX * 0.4f + vx * 0.6f;
+                        camVelY = camVelY * 0.4f + vy * 0.6f;
+                        camRX = camStickFromVelocity(camVelX);
+                        camRY = camStickFromVelocity(camVelY);
                         uiHandler.removeCallbacks(camResetRunnable);
                         uiHandler.postDelayed(camResetRunnable, 55L);
                     }

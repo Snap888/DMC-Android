@@ -1648,6 +1648,13 @@ static void *crt_thread_trampoline(void *lp) {
     uint32_t start_va = ta->start_va, arg_va = ta->arg_va;
     dmc_thread_ctx_t *volatile tctx = ta->tctx;
     free(ta);
+#ifndef _WIN32
+    {   /* Host thread name = guest entry VA until UE3's SetThreadName renames it */
+        char tn[16];
+        snprintf(tn, sizeof(tn), "g%08X", (unsigned)start_va);
+        (void)pthread_setname_np(pthread_self(), tn);
+    }
+#endif
     if (!tctx) tctx = dmc_thread_acquire(0);
     if (!tctx) {
 #ifdef _WIN32

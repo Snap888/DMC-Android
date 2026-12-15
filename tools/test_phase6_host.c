@@ -914,6 +914,7 @@ static void test_steam_all_interfaces_abi(CPU *c) {
 
 static uint32_t g_mock_cr_calls = 0u, g_mock_cr_this = 0u, g_mock_cr_iofail = 0u;
 static uint64_t g_mock_cr_handle = 0ULL;
+static uint8_t  g_mock_cr_param[32];
 static uint32_t g_mock_cb_recv_calls = 0u, g_mock_cb_recv_res = 0u;
 static uint64_t g_mock_cb_recv_gid = 0ULL, g_mock_cb_recv_sid = 0ULL;
 static uint32_t g_mock_cb_stored_calls = 0u, g_mock_cb_stored_res = 0u;
@@ -924,6 +925,7 @@ static void mock_ccallresult_run(CPU *c) {
     g_mock_cr_this   = c->ecx;
     g_mock_cr_iofail = hle_arg(c, 2u);
     g_mock_cr_handle = (uint64_t)hle_arg(c, 3u) | ((uint64_t)hle_arg(c, 4u) << 32);
+    if (hle_arg(c, 1u)) memcpy(g_mock_cr_param, guest_ptr(hle_arg(c, 1u)), sizeof(g_mock_cr_param));
     /* Clobber callee-saved regs intentionally to test SteamAPI_RunCallbacks preservation! */
     c->ebx = 0x11111111u; c->esi = 0x22222222u; c->edi = 0x33333333u;
     hle_ret_thiscall(c, 4u, 0u);
@@ -1035,6 +1037,71 @@ static void test_steam_callbacks_and_callresults(CPU *c) {
     guest_free(mem);
 }
 
+/* 0.7.6: offline leaderboards complete with real payloads so DmC's Mission Complete
+ * "Submitting score" flow (find handler 0x01804C40 -> queued uploads) finishes. */
+static void test_steam_offline_leaderboards(CPU *c) {
+    printf("\n--- Test 6.8: 0.7.6 Offline Leaderboard Find/Upload CallResults ---\n");
+    uint32_t stats_va  = call_steam_getter(c, "SteamUserStats");
+    uint32_t fn_reg_cr = dmc_hle_resolve_proc("steam_api.dll", "SteamAPI_RegisterCallResult");
+    uint32_t fn_run    = dmc_hle_resolve_proc("steam_api.dll", "SteamAPI_RunCallbacks");
+    { uint32_t e0 = c->esp; push32(c, 0x00409999u); dispatch(c, fn_run); c->esp = e0; }
+
+    uint32_t mem = guest_malloc(256u);
+    memset(guest_ptr(mem), 0, 256u);
+    uint32_t vt = mem, obj = mem + 32u, name = mem + 64u;
+    wr32(vt, dmc_hle_alloc_dynamic_slot(mock_ccallresult_run, "mock_cr_run_lb"));
+    wr32(obj, vt);
+    strcpy((char *)guest_ptr(name), "DmC_Mission02_Score");
+    uint32_t esp0 = c->esp;
+
+    /* FindOrCreateLeaderboard(name, Descending=2, Numeric=1) */
+    uint32_t a_find[3] = { name, 2u, 1u };
+    uint64_t h = call_thiscall64(c, stats_va, 22u, a_find, 3u);
+    push32(c, (uint32_t)(h >> 32)); push32(c, (uint32_t)h); push32(c, obj); push32(c, 0x00409999u); dispatch(c, fn_reg_cr); c->esp = esp0;
+    g_mock_cr_calls = 0u; memset(g_mock_cr_param, 0xEE, sizeof(g_mock_cr_param));
+    push32(c, 0x00409999u); dispatch(c, fn_run); c->esp = esp0;
+    uint64_t lb = 0ULL; memcpy(&lb, g_mock_cr_param, 8);
+    CHECK(g_mock_cr_calls == 1u && g_mock_cr_iofail == 0u && g_mock_cr_handle == h && lb != 0ULL && g_mock_cr_param[8] == 1u,
+          "FindOrCreateLeaderboard -> LeaderboardFindResult_t (bIOFailure=0, lb=%llu, found=%u)",
+          (unsigned long long)lb, g_mock_cr_param[8]);
+
+    /* Same name via FindLeaderboard returns the same handle; GetLeaderboardName round-trips */
+    uint32_t a_find1[1] = { name };
+    uint64_t h_b = call_thiscall64(c, stats_va, 23u, a_find1, 1u);
+    push32(c, (uint32_t)(h_b >> 32)); push32(c, (uint32_t)h_b); push32(c, obj); push32(c, 0x00409999u); dispatch(c, fn_reg_cr); c->esp = esp0;
+    push32(c, 0x00409999u); dispatch(c, fn_run); c->esp = esp0;
+    uint64_t lb_b = 0ULL; memcpy(&lb_b, g_mock_cr_param, 8);
+    uint32_t a_lb[2] = { (uint32_t)lb, (uint32_t)(lb >> 32) };
+    uint32_t nm  = call_thiscall(c, stats_va, 24u, a_lb, 2u);
+    uint32_t srt = call_thiscall(c, stats_va, 26u, a_lb, 2u);
+    uint32_t dsp = call_thiscall(c, stats_va, 27u, a_lb, 2u);
+    CHECK(lb_b == lb && nm && strcmp((const char *)guest_ptr(nm), "DmC_Mission02_Score") == 0 && srt == 2u && dsp == 1u && c->esp == esp0,
+          "FindLeaderboard reuses lb, GetLeaderboardName='%s', sort=%u, display=%u (ESP exact)",
+          nm ? (const char *)guest_ptr(nm) : "(null)", srt, dsp);
+
+    /* UploadLeaderboardScore(lb, KeepBest=1, 123456, NULL, 0) */
+    uint32_t a_up[6] = { (uint32_t)lb, (uint32_t)(lb >> 32), 1u, 123456u, 0u, 0u };
+    uint64_t hu = call_thiscall64(c, stats_va, 31u, a_up, 6u);
+    push32(c, (uint32_t)(hu >> 32)); push32(c, (uint32_t)hu); push32(c, obj); push32(c, 0x00409999u); dispatch(c, fn_reg_cr); c->esp = esp0;
+    g_mock_cr_calls = 0u;
+    push32(c, 0x00409999u); dispatch(c, fn_run); c->esp = esp0;
+    uint64_t up_lb = 0ULL; int32_t up_score = 0;
+    memcpy(&up_lb, g_mock_cr_param + 8, 8); memcpy(&up_score, g_mock_cr_param + 16, 4);
+    CHECK(g_mock_cr_calls == 1u && g_mock_cr_iofail == 0u && g_mock_cr_param[0] == 1u && up_lb == lb && up_score == 123456,
+          "UploadLeaderboardScore -> LeaderboardScoreUploaded_t (bSuccess=%u, lb=%llu, score=%d, bIOFailure=0)",
+          g_mock_cr_param[0], (unsigned long long)up_lb, up_score);
+
+    /* Unknown leaderboard handle keeps the old offline failure path */
+    uint32_t a_bad[6] = { 0x1234u, 0u, 1u, 5u, 0u, 0u };
+    uint64_t hb = call_thiscall64(c, stats_va, 31u, a_bad, 6u);
+    push32(c, (uint32_t)(hb >> 32)); push32(c, (uint32_t)hb); push32(c, obj); push32(c, 0x00409999u); dispatch(c, fn_reg_cr); c->esp = esp0;
+    g_mock_cr_calls = 0u;
+    push32(c, 0x00409999u); dispatch(c, fn_run); c->esp = esp0;
+    CHECK(g_mock_cr_calls == 1u && g_mock_cr_iofail == 1u,
+          "Upload to an unknown leaderboard still completes with bIOFailure=1");
+    guest_free(mem);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
@@ -1073,6 +1140,7 @@ int main(void) {
     test_steam_remote_storage_saves(&cpu);
     test_steam_all_interfaces_abi(&cpu);
     test_steam_callbacks_and_callresults(&cpu);
+    test_steam_offline_leaderboards(&cpu);
 
     dmc_hle_shutdown();
     dmc_teb_system_destroy();

@@ -581,8 +581,19 @@ void dmc_hle_dump_recent(void) {
     fflush(stderr);
 }
 
+/* The global HLE call counter and the recent-call ring are diagnostics read only by the
+ * host gates (dmc_hle_dump_recent / total_hle_calls in tools/test_phase*). Every guest
+ * thread passes through here thousands of times per frame, so on Android the shared
+ * counter + ring cache lines bounce between the game, render, audio and job cores
+ * (~6% of the game and render threads in simpleperf). Keep them on host builds only. */
+#if !defined(__ANDROID__) || defined(DMC_HLE_CALL_RING)
+#define DMC_HLE_RECORD_CALLS 1
+#endif
+
 static void hle_master_dispatch(CPU *c, uint32_t sentinel_va) {
+#ifdef DMC_HLE_RECORD_CALLS
     uint64_t seq = __atomic_add_fetch(&g_env.total_hle_calls, 1ULL, __ATOMIC_RELAXED);
+#endif
     uint32_t idx = (sentinel_va - DMC_HLE_BASE) / DMC_HLE_STRIDE;
     if (idx >= DMC_HLE_MAX_SLOTS) {
         dmc_hle_log("HLE", "INVALID SENTINEL 0x%08X", sentinel_va);
@@ -591,6 +602,7 @@ static void hle_master_dispatch(CPU *c, uint32_t sentinel_va) {
     }
 
     const hle_slot_meta_t *sm = &g_slots[idx];
+#ifdef DMC_HLE_RECORD_CALLS
     uint32_t rpos = __atomic_fetch_add(&g_hle_ring_pos, 1u, __ATOMIC_RELAXED) & (HLE_RING_SIZE - 1u);
     g_hle_ring[rpos].seq    = seq;
     g_hle_ring[rpos].ret_va = rd32(c->esp);
@@ -598,6 +610,7 @@ static void hle_master_dispatch(CPU *c, uint32_t sentinel_va) {
     g_hle_ring[rpos].a2     = hle_arg(c, 2);
     g_hle_ring[rpos].a3     = hle_arg(c, 3);
     g_hle_ring[rpos].label  = sm->label;
+#endif
 
     if (g_env.trace_hle) {
         dmc_hle_log("HLE_TRACE", "#%llu %s (esp=0x%08X a1=0x%X a2=0x%X a3=0x%X)",

@@ -109,7 +109,53 @@ static struct {
     uint32_t         slab_heads[NUM_SIZE_CLASSES]; /* head slab VA per class */
 
     dmc_alloc_stats_t stats;
+
+#ifndef _WIN32
+    /* POSIX/Android: the whole heap span is made PROT_READ|WRITE once at init (the
+     * arena is MAP_NORESERVE, so this charges no commit and touches no page). Commit
+     * then needs no syscall and decommit is a single madvise(MADV_DONTNEED), which
+     * also guarantees every byte in free_spans reads as zero. Freed committed blocks
+     * up to VMM_CACHE_MAX_BLOCK are parked (still resident) in a small LIFO cache and
+     * handed back to the next allocation of the same size without any syscall or
+     * page fault: simpleperf showed mprotect/madvise from GMalloc's VirtualAlloc/Free
+     * and from D3D9 staging churn as ~20% of the game and render threads' kernel
+     * time, taken while holding the guest GMalloc lock. */
+    int              heap_premapped;
+    uint32_t         cache_count;
+    uint32_t         cache_bytes;
+    vmm_free_span_t  cache[64];
+#endif
 } g_alloc;
+
+#ifndef _WIN32
+#define VMM_CACHE_SLOTS     64u
+#define VMM_CACHE_MAX_BLOCK (4u << 20)   /* 4 MB */
+#define VMM_CACHE_BUDGET    (64u << 20)  /* resident bytes parked at most */
+static inline int heap_range_premapped(size_t start, size_t len) {
+    return g_alloc.heap_premapped && start >= (size_t)DMC_VA_HEAP_BASE &&
+           start + len <= (size_t)DMC_VA_HEAP_END;
+}
+#endif
+
+/* Per-call user-heap counters (alloc/free counts, live/peak user bytes) are only read
+ * by the host allocator gate (tools/test_phase3_host.c). Every guest thread updates
+ * them on every malloc/free, so on Android the shared cache line ping-pongs between
+ * the game, render, Wwise and job threads; compile them out there. VMM counters
+ * (live_vmm_bytes, used by GetProcessMemoryInfo) are unaffected. */
+#if defined(__ANDROID__) && !defined(DMC_ALLOC_USER_STATS)
+#define DMC_ALLOC_STAT_ADD(field, v)  ((void)(v))
+#define DMC_ALLOC_STAT_SUB(field, v)  ((void)(v))
+#define DMC_ALLOC_STAT_LIVE_ADD(v)    ((void)(v))
+#else
+#define DMC_ALLOC_STAT_ADD(field, v)  ((void)__atomic_add_fetch(&g_alloc.stats.field, (v), __ATOMIC_RELAXED))
+#define DMC_ALLOC_STAT_SUB(field, v)  ((void)__atomic_sub_fetch(&g_alloc.stats.field, (v), __ATOMIC_RELAXED))
+#define DMC_ALLOC_STAT_LIVE_ADD(v) do { \
+        uint64_t live_ = __atomic_add_fetch(&g_alloc.stats.live_user_bytes, (uint64_t)(v), __ATOMIC_RELAXED); \
+        uint64_t peak_ = __atomic_load_n(&g_alloc.stats.peak_user_bytes, __ATOMIC_RELAXED); \
+        while (live_ > peak_ && !__atomic_compare_exchange_n(&g_alloc.stats.peak_user_bytes, &peak_, live_, 1, \
+                                                             __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {} \
+    } while (0)
+#endif
 
 static inline uint32_t align_up_u32(uint32_t v, uint32_t a) {
     return (v + a - 1u) & ~(a - 1u);
@@ -133,6 +179,7 @@ static int os_commit_rw(uint32_t va, uint32_t size) {
     void *p = VirtualAlloc(g_guest_mem + start, len, MEM_COMMIT, PAGE_READWRITE);
     return p ? 0 : -1;
 #else
+    if (heap_range_premapped(start, len)) return 0;
     return mprotect(g_guest_mem + start, len, PROT_READ | PROT_WRITE) == 0 ? 0 : -1;
 #endif
 }
@@ -148,7 +195,9 @@ static void os_decommit_pages(uint32_t va, uint32_t size) {
     /* NEVER pass MEM_RELEASE on a sub-range of the 3 GB reserved arena! */
     VirtualFree(g_guest_mem + start, len, MEM_DECOMMIT);
 #else
-    mprotect(g_guest_mem + start, len, PROT_NONE);
+    if (!heap_range_premapped(start, len)) {
+        mprotect(g_guest_mem + start, len, PROT_NONE);
+    }
     madvise(g_guest_mem + start, len, MADV_DONTNEED);
 #endif
 }
@@ -256,6 +305,38 @@ static void vmm_return_free_span_locked(uint32_t base, uint32_t size) {
     }
 }
 
+#ifndef _WIN32
+/* Return the oldest parked block to free_spans (zeroing it with MADV_DONTNEED). */
+static void vmm_cache_evict_oldest_locked(void) {
+    if (g_alloc.cache_count == 0u) return;
+    vmm_free_span_t b = g_alloc.cache[0];
+    memmove(&g_alloc.cache[0], &g_alloc.cache[1],
+            (size_t)(g_alloc.cache_count - 1u) * sizeof(vmm_free_span_t));
+    g_alloc.cache_count--;
+    g_alloc.cache_bytes -= b.size;
+    os_decommit_pages(b.base, b.size);
+    vmm_return_free_span_locked(b.base, b.size);
+}
+
+static void vmm_cache_flush_locked(void) {
+    while (g_alloc.cache_count) vmm_cache_evict_oldest_locked();
+}
+
+/* Take a parked block of exactly aligned_size (newest first: warmest in cache). */
+static uint32_t vmm_cache_take_locked(uint32_t aligned_size) {
+    for (uint32_t i = g_alloc.cache_count; i-- > 0u;) {
+        if (g_alloc.cache[i].size != aligned_size) continue;
+        uint32_t base = g_alloc.cache[i].base;
+        memmove(&g_alloc.cache[i], &g_alloc.cache[i + 1u],
+                (size_t)(g_alloc.cache_count - i - 1u) * sizeof(vmm_free_span_t));
+        g_alloc.cache_count--;
+        g_alloc.cache_bytes -= aligned_size;
+        return base;
+    }
+    return 0u;
+}
+#endif
+
 /* Allocate a 64 KB-aligned virtual range from free_spans (must hold vmm_lock). */
 static uint32_t vmm_alloc_locked(uint32_t hint_va,
                                  uint32_t aligned_size,
@@ -269,6 +350,40 @@ static uint32_t vmm_alloc_locked(uint32_t hint_va,
     uint32_t chosen = 0u;
     uint32_t span_idx = 0xFFFFFFFFu;
 
+#ifndef _WIN32
+    if (hint_va == 0u && commit && g_alloc.heap_premapped) {
+        uint32_t base = vmm_cache_take_locked(aligned_size);
+        if (base != 0u) {
+            /* Parked blocks keep their old bytes. VirtualAlloc must return zeroed
+             * pages, and so must big heap blocks (Windows serves those from
+             * VirtualAlloc too); slab pages and ordinary malloc blocks need not. */
+            if (kind == VMM_KIND_USER_VALLOC || (kind == VMM_KIND_LARGE && user_size >= 0x7F000u)) {
+                memset(g_guest_mem + (size_t)base, 0, aligned_size);
+            }
+            vmm_region_t reg;
+            reg.base      = base;
+            reg.size      = aligned_size;
+            reg.user_va   = base + user_va_off;
+            reg.user_size = user_size;
+            reg.committed = 1u;
+            reg.protect   = protect;
+            reg.kind      = kind;
+            vmm_insert_region_locked(&reg);
+            g_alloc.stats.live_vmm_bytes += aligned_size;
+            if (g_alloc.stats.live_vmm_bytes > g_alloc.stats.peak_vmm_bytes) {
+                g_alloc.stats.peak_vmm_bytes = g_alloc.stats.live_vmm_bytes;
+            }
+            return base;
+        }
+    }
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (attempt == 1) {
+            /* Parked blocks may hold the requested VA or fragment the space. */
+            if (g_alloc.cache_count == 0u) break;
+            vmm_cache_flush_locked();
+            if (vmm_ensure_caps() != 0) return 0u;
+        }
+#endif
     if (hint_va != 0u) {
         uint32_t req = hint_va & ~GRAN_MASK;
         if (req < DMC_VA_HEAP_BASE || (uint64_t)req + aligned_size > (uint64_t)DMC_VA_HEAP_END) {
@@ -283,7 +398,9 @@ static uint32_t vmm_alloc_locked(uint32_t hint_va,
                 break;
             }
         }
+#ifdef _WIN32
         if (span_idx == 0xFFFFFFFFu) return 0u;
+#endif
     } else {
         /* First-fit in free_spans */
         for (uint32_t i = 0; i < g_alloc.free_count; ++i) {
@@ -293,13 +410,22 @@ static uint32_t vmm_alloc_locked(uint32_t hint_va,
                 break;
             }
         }
-        if (span_idx == 0xFFFFFFFFu) return 0u;
     }
+#ifndef _WIN32
+        if (span_idx != 0xFFFFFFFFu) break;
+    }
+#endif
+    if (span_idx == 0xFFFFFFFFu) return 0u;
 
     if (commit) {
         if (os_commit_rw(chosen, aligned_size) != 0) {
             return 0u;
         }
+#ifndef _WIN32
+        /* Premapped heap: free_spans only hold never-touched or MADV_DONTNEED'd pages,
+         * which already read as zero; writing them would fault every page in. */
+        if (!heap_range_premapped(chosen, aligned_size))
+#endif
         memset(g_guest_mem + (size_t)chosen, 0, aligned_size);
     }
 
@@ -355,10 +481,31 @@ static int vmm_free_base_locked(uint32_t base_va) {
     int was_committed = (int)g_alloc.regions[idx].committed;
     vmm_remove_region_idx_locked((uint32_t)idx);
 
-    if (was_committed) {
-        os_decommit_pages(base_va, sz);
+#ifndef _WIN32
+    if (g_alloc.heap_premapped) {
+        if (was_committed && sz <= VMM_CACHE_MAX_BLOCK) {
+            while (g_alloc.cache_count >= VMM_CACHE_SLOTS ||
+                   (g_alloc.cache_count && g_alloc.cache_bytes + sz > VMM_CACHE_BUDGET)) {
+                vmm_cache_evict_oldest_locked();
+            }
+            g_alloc.cache[g_alloc.cache_count].base = base_va;
+            g_alloc.cache[g_alloc.cache_count].size = sz;
+            g_alloc.cache_count++;
+            g_alloc.cache_bytes += sz;
+        } else {
+            /* Always zero on release, even reserve-only regions: free_spans must
+             * read as zero now that the heap is never PROT_NONE. */
+            os_decommit_pages(base_va, sz);
+            vmm_return_free_span_locked(base_va, sz);
+        }
+    } else
+#endif
+    {
+        if (was_committed) {
+            os_decommit_pages(base_va, sz);
+        }
+        vmm_return_free_span_locked(base_va, sz);
     }
-    vmm_return_free_span_locked(base_va, sz);
 
     if (g_alloc.stats.live_vmm_bytes >= sz) {
         g_alloc.stats.live_vmm_bytes -= sz;
@@ -393,6 +540,13 @@ int dmc_guest_alloc_init(dmc_guest_arena_t *arena) {
     g_alloc.free_spans[0].base = DMC_VA_HEAP_BASE;
     g_alloc.free_spans[0].size = DMC_VA_HEAP_END - DMC_VA_HEAP_BASE;
     g_alloc.free_count         = 1u;
+#ifndef _WIN32
+    if ((uint64_t)arena->size >= (uint64_t)DMC_VA_HEAP_END &&
+        mprotect(g_guest_mem + DMC_VA_HEAP_BASE, (size_t)(DMC_VA_HEAP_END - DMC_VA_HEAP_BASE),
+                 PROT_READ | PROT_WRITE) == 0) {
+        g_alloc.heap_premapped = 1;
+    }
+#endif
     g_alloc.initialized        = 1;
     return 0;
 }
@@ -401,11 +555,21 @@ void dmc_guest_alloc_destroy(void) {
     if (!g_alloc.initialized) return;
 
     dmc_mutex_lock(&g_alloc.vmm_lock);
+#ifndef _WIN32
+    vmm_cache_flush_locked();
+#endif
     for (uint32_t i = 0; i < g_alloc.region_count; ++i) {
         if (g_alloc.regions[i].committed) {
             os_decommit_pages(g_alloc.regions[i].base, g_alloc.regions[i].size);
         }
     }
+#ifndef _WIN32
+    if (g_alloc.heap_premapped) {
+        g_alloc.heap_premapped = 0;
+        mprotect(g_guest_mem + DMC_VA_HEAP_BASE, (size_t)(DMC_VA_HEAP_END - DMC_VA_HEAP_BASE), PROT_NONE);
+        madvise(g_guest_mem + DMC_VA_HEAP_BASE, (size_t)(DMC_VA_HEAP_END - DMC_VA_HEAP_BASE), MADV_DONTNEED);
+    }
+#endif
     free(g_alloc.regions);
     free(g_alloc.free_spans);
     dmc_mutex_unlock(&g_alloc.vmm_lock);
@@ -439,11 +603,9 @@ static uint32_t slab_alloc_in_class(int cls) {
             uint32_t slot_va = hdr->free_head_va;
             hdr->free_head_va = rd32(slot_va);
             hdr->used_slots++;
-            __atomic_add_fetch(&g_alloc.stats.total_alloc_calls, 1ULL, __ATOMIC_RELAXED);
-            __atomic_add_fetch(&g_alloc.stats.slab_alloc_hits, 1ULL, __ATOMIC_RELAXED);
-            uint64_t live = __atomic_add_fetch(&g_alloc.stats.live_user_bytes, slot_sz, __ATOMIC_RELAXED);
-            uint64_t peak = __atomic_load_n(&g_alloc.stats.peak_user_bytes, __ATOMIC_RELAXED);
-            while (live > peak && !__atomic_compare_exchange_n(&g_alloc.stats.peak_user_bytes, &peak, live, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+            DMC_ALLOC_STAT_ADD(total_alloc_calls, 1ULL);
+            DMC_ALLOC_STAT_ADD(slab_alloc_hits, 1ULL);
+            DMC_ALLOC_STAT_LIVE_ADD(slot_sz);
             dmc_mutex_unlock(&g_alloc.slab_locks[cls]);
             return slot_va;
         }
@@ -498,11 +660,9 @@ static uint32_t slab_alloc_in_class(int cls) {
     }
     g_alloc.slab_heads[cls] = new_slab_va;
 
-    __atomic_add_fetch(&g_alloc.stats.total_alloc_calls, 1ULL, __ATOMIC_RELAXED);
-    __atomic_add_fetch(&g_alloc.stats.slab_alloc_hits, 1ULL, __ATOMIC_RELAXED);
-    uint64_t live = __atomic_add_fetch(&g_alloc.stats.live_user_bytes, slot_sz, __ATOMIC_RELAXED);
-    uint64_t peak = __atomic_load_n(&g_alloc.stats.peak_user_bytes, __ATOMIC_RELAXED);
-    while (live > peak && !__atomic_compare_exchange_n(&g_alloc.stats.peak_user_bytes, &peak, live, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+    DMC_ALLOC_STAT_ADD(total_alloc_calls, 1ULL);
+    DMC_ALLOC_STAT_ADD(slab_alloc_hits, 1ULL);
+    DMC_ALLOC_STAT_LIVE_ADD(slot_sz);
 
     dmc_mutex_unlock(&g_alloc.slab_locks[cls]);
     return first_slot_va;
@@ -517,8 +677,8 @@ static void slab_free_slot(uint32_t slab_va, uint32_t slot_va, int cls) {
     hdr->free_head_va = slot_va;
     if (hdr->used_slots > 0u) hdr->used_slots--;
 
-    __atomic_add_fetch(&g_alloc.stats.total_free_calls, 1ULL, __ATOMIC_RELAXED);
-    __atomic_sub_fetch(&g_alloc.stats.live_user_bytes, slot_sz, __ATOMIC_RELAXED);
+    DMC_ALLOC_STAT_ADD(total_free_calls, 1ULL);
+    DMC_ALLOC_STAT_SUB(live_user_bytes, slot_sz);
 
     /* Keep at least 1 hot slab per class; release empty extra slabs back to VMM */
     if (hdr->used_slots == 0u && (hdr->prev_slab_va != 0u || hdr->next_slab_va != 0u)) {
@@ -573,11 +733,9 @@ static uint32_t large_alloc(uint32_t size, uint32_t alignment) {
     lh->user_size  = size;
     lh->alignment  = alignment;
 
-    __atomic_add_fetch(&g_alloc.stats.total_alloc_calls, 1ULL, __ATOMIC_RELAXED);
-    __atomic_add_fetch(&g_alloc.stats.large_alloc_hits, 1ULL, __ATOMIC_RELAXED);
-    uint64_t live = __atomic_add_fetch(&g_alloc.stats.live_user_bytes, size, __ATOMIC_RELAXED);
-    uint64_t peak = __atomic_load_n(&g_alloc.stats.peak_user_bytes, __ATOMIC_RELAXED);
-    while (live > peak && !__atomic_compare_exchange_n(&g_alloc.stats.peak_user_bytes, &peak, live, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+    DMC_ALLOC_STAT_ADD(total_alloc_calls, 1ULL);
+    DMC_ALLOC_STAT_ADD(large_alloc_hits, 1ULL);
+    DMC_ALLOC_STAT_LIVE_ADD(size);
 
     return user_va;
 }
@@ -671,8 +829,8 @@ void guest_free(uint32_t va) {
             dmc_mutex_lock(&g_alloc.vmm_lock);
             vmm_free_base_locked(page_va);
             dmc_mutex_unlock(&g_alloc.vmm_lock);
-            __atomic_add_fetch(&g_alloc.stats.total_free_calls, 1ULL, __ATOMIC_RELAXED);
-            __atomic_sub_fetch(&g_alloc.stats.live_user_bytes, usz, __ATOMIC_RELAXED);
+            DMC_ALLOC_STAT_ADD(total_free_calls, 1ULL);
+            DMC_ALLOC_STAT_SUB(live_user_bytes, usz);
             return;
         }
     }
@@ -685,8 +843,8 @@ void guest_free(uint32_t va) {
         uint32_t usz     = g_alloc.regions[idx].user_size;
         vmm_free_base_locked(base_va);
         dmc_mutex_unlock(&g_alloc.vmm_lock);
-        __atomic_add_fetch(&g_alloc.stats.total_free_calls, 1ULL, __ATOMIC_RELAXED);
-        __atomic_sub_fetch(&g_alloc.stats.live_user_bytes, usz, __ATOMIC_RELAXED);
+        DMC_ALLOC_STAT_ADD(total_free_calls, 1ULL);
+        DMC_ALLOC_STAT_SUB(live_user_bytes, usz);
         return;
     }
     dmc_mutex_unlock(&g_alloc.vmm_lock);

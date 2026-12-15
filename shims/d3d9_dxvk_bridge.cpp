@@ -27,6 +27,7 @@
 #else
 #define DXVK_NATIVE 1
 #include <dlfcn.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #ifdef __ANDROID__
 #include <adrenotools/driver.h>
@@ -45,6 +46,7 @@
 #include <deque>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -118,6 +120,15 @@ struct ProxyEntry {
 
 static constexpr size_t MAX_RETIRED_PROXIES = 256u;
 
+/* Bumped (under g_d3d.mutex) on every va_to_proxy insert/erase/clear. lookup_proxy()
+ * keeps a small per-thread cache that is valid only while the epoch is unchanged, so
+ * the hot SetSamplerState/SetTexture/SetStreamSource path skips the global mutex and
+ * hash lookup while returning exactly what the map would. */
+static std::atomic<uint64_t> g_proxy_map_epoch{1u};
+static inline void bump_proxy_epoch_locked() {
+    g_proxy_map_epoch.fetch_add(1u, std::memory_order_release);
+}
+
 struct BridgeState {
     std::mutex mutex;
     uint32_t   vtables[IFACE_COUNT] = {};
@@ -148,6 +159,9 @@ struct BridgeState {
     std::vector<void*> held_native_windows;
     char       cache_dir[1024]   = {};
     char       vk_driver[1024]   = {};
+    int        vk_driver_mode    = DMC_VK_DRIVER_BUNDLED_TURNIP;
+    char       vk_custom_dir[1024] = {};
+    char       vk_custom_name[256] = {};
 
     IDirect3D9* (WINAPI *pfn_Direct3DCreate9)(UINT) = nullptr;
     int         (WINAPI *pfn_D3DPERF_BeginEvent)(D3DCOLOR, LPCWSTR) = nullptr;
@@ -248,9 +262,40 @@ static bool ensure_backend_loaded() {
     setenv("DXVK_LOG_LEVEL", "info", 0);
     if (g_d3d.cache_dir[0]) {
         setenv("DXVK_STATE_CACHE_PATH", g_d3d.cache_dir, 1);
+        /* Mesa/Turnip on-disk shader cache: on Android it is off unless asked for, and
+         * with graphics pipeline libraries DXVK's own state cache stays empty for D3D9,
+         * so every run recompiled every shader (combat stutter). Isolate per custom
+         * driver folder so switching Turnip builds never hits cross-version cache bugs. */
+        char mesa_dir[1200];
+        if (g_d3d.vk_driver_mode == DMC_VK_DRIVER_CUSTOM && g_d3d.vk_custom_dir[0]) {
+            /* Extract basename of custom driver folder (e.g. drv_123456) */
+            const char* d = g_d3d.vk_custom_dir;
+            size_t len = strlen(d);
+            while (len > 0 && d[len - 1] == '/') --len;
+            const char* slash = nullptr;
+            for (size_t i = len; i > 0; --i) {
+                if (d[i - 1] == '/') { slash = d + i; break; }
+            }
+            const char* tag = slash ? slash : d;
+            size_t tag_len = slash ? (size_t)((d + len) - slash) : len;
+            if (tag_len == 0 || tag_len > 64) {
+                snprintf(mesa_dir, sizeof(mesa_dir), "%s/mesa_shader_cache_custom", g_d3d.cache_dir);
+            } else {
+                snprintf(mesa_dir, sizeof(mesa_dir), "%s/mesa_cache_%.*s",
+                         g_d3d.cache_dir, static_cast<int>(tag_len), tag);
+            }
+        } else {
+            snprintf(mesa_dir, sizeof(mesa_dir), "%s/mesa_shader_cache", g_d3d.cache_dir);
+        }
+        mkdir(mesa_dir, 0700);
+        setenv("MESA_SHADER_CACHE_DIR", mesa_dir, 1);
+        setenv("MESA_SHADER_CACHE_DISABLE", "false", 0);
+        setenv("MESA_SHADER_CACHE_MAX_SIZE", "512M", 0);
     }
     if (g_d3d.vk_driver[0]) {
         setenv("DXVK_VULKAN_LIB", g_d3d.vk_driver, 1);
+    } else {
+        unsetenv("DXVK_VULKAN_LIB");
     }
     char wbuf[32], hbuf[32];
     int env_w = (g_d3d.render_w > 0) ? g_d3d.render_w : (g_d3d.surface_w > 0 ? g_d3d.surface_w : 1280);
@@ -262,48 +307,84 @@ static bool ensure_backend_loaded() {
 
     const dmc_hle_env_t* env = dmc_hle_env();
 #ifdef __ANDROID__
-    /* On Qualcomm Adreno devices (/dev/kgsl-3d0 accessible), load our bundled Mesa Turnip
-     * Vulkan 1.4 ICD via libadrenotools so phones with stock Vulkan 1.1 drivers (e.g. Adreno 650)
-     * satisfy DXVK v2.4.1's Vulkan 1.3+ requirement. Falls back cleanly to system libvulkan.so. */
-    if (!g_d3d.vk_so && !g_d3d.vk_driver[0] &&
-        env && env->host_ctx && env->host_ctx->native_lib_dir[0] &&
-        access("/dev/kgsl-3d0", R_OK | W_OK) == 0) {
-        char lib_dir_slash[1040];
-        size_t nlen = strlen(env->host_ctx->native_lib_dir);
-        if (nlen > 0 && env->host_ctx->native_lib_dir[nlen - 1] == '/') {
-            snprintf(lib_dir_slash, sizeof(lib_dir_slash), "%.1024s", env->host_ctx->native_lib_dir);
-        } else {
-            snprintf(lib_dir_slash, sizeof(lib_dir_slash), "%.1024s/", env->host_ctx->native_lib_dir);
+    auto try_adrenotools_load = [&](const char* hook_dir_slash,
+                                    const char* driver_dir_slash,
+                                    const char* driver_so_name,
+                                    const char* label) -> bool {
+        char full_so[1300];
+        snprintf(full_so, sizeof(full_so), "%s%s", driver_dir_slash, driver_so_name);
+        if (access(full_so, R_OK) != 0) {
+            dmc_hle_log("D3D9", "WARN: %s driver file not readable: %s", label, full_so);
+            return false;
         }
-        char turnip_path[1100];
-        snprintf(turnip_path, sizeof(turnip_path), "%.1040slibvulkan_turnip.so", lib_dir_slash);
-        if (access(turnip_path, R_OK) == 0) {
-            dmc_hle_log("D3D9", "Adreno KGSL detected; loading Mesa Turnip via libadrenotools (%s)", turnip_path);
-            void* vk_handle = adrenotools_open_libvulkan(
-                RTLD_NOW,
-                ADRENOTOOLS_DRIVER_CUSTOM,
-                nullptr,
-                lib_dir_slash,
-                lib_dir_slash,
-                "libvulkan_turnip.so",
-                nullptr,
-                nullptr);
-            if (vk_handle) {
-                void* pfn_gipa = dlsym(vk_handle, "vkGetInstanceProcAddr");
-                if (pfn_gipa) {
-                    g_d3d.vk_so = vk_handle;
-                    char hexbuf[32];
-                    snprintf(hexbuf, sizeof(hexbuf), "%llx",
-                             static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(pfn_gipa)));
-                    setenv("DXVK_VK_GET_INSTANCE_PROC_ADDR", hexbuf, 1);
-                    dmc_hle_log("D3D9", "Mesa Turnip Vulkan loader active (vkGetInstanceProcAddr=0x%s)", hexbuf);
-                } else {
-                    dmc_hle_log("D3D9", "WARN: adrenotools libvulkan missing vkGetInstanceProcAddr; falling back to system Vulkan");
-                    unsetenv("DXVK_VK_GET_INSTANCE_PROC_ADDR");
-                }
+        dmc_hle_log("D3D9", "Loading %s Vulkan driver via libadrenotools (%s)", label, full_so);
+        void* vk_handle = adrenotools_open_libvulkan(
+            RTLD_NOW,
+            ADRENOTOOLS_DRIVER_CUSTOM,
+            nullptr,
+            hook_dir_slash,
+            driver_dir_slash,
+            driver_so_name,
+            nullptr,
+            nullptr);
+        if (!vk_handle) {
+            dmc_hle_log("D3D9", "WARN: adrenotools_open_libvulkan returned null for %s (%s)", label, full_so);
+            return false;
+        }
+        void* pfn_gipa = dlsym(vk_handle, "vkGetInstanceProcAddr");
+        if (!pfn_gipa) {
+            dmc_hle_log("D3D9", "WARN: adrenotools handle for %s missing vkGetInstanceProcAddr", label);
+            return false;
+        }
+        g_d3d.vk_so = vk_handle;
+        char hexbuf[32];
+        snprintf(hexbuf, sizeof(hexbuf), "%llx",
+                 static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(pfn_gipa)));
+        setenv("DXVK_VK_GET_INSTANCE_PROC_ADDR", hexbuf, 1);
+        dmc_hle_log("D3D9", "%s Vulkan driver active (vkGetInstanceProcAddr=0x%s)", label, hexbuf);
+        return true;
+    };
+
+    if (!g_d3d.vk_so && !g_d3d.vk_driver[0]) {
+        unsetenv("DXVK_VK_GET_INSTANCE_PROC_ADDR");
+        if (g_d3d.vk_driver_mode == DMC_VK_DRIVER_SYSTEM) {
+            dmc_hle_log("D3D9", "Vulkan driver mode: System Vulkan (skipping libadrenotools/Turnip)");
+        } else if (env && env->host_ctx && env->host_ctx->native_lib_dir[0]) {
+            char lib_dir_slash[1040];
+            size_t nlen = strlen(env->host_ctx->native_lib_dir);
+            if (nlen > 0 && env->host_ctx->native_lib_dir[nlen - 1] == '/') {
+                snprintf(lib_dir_slash, sizeof(lib_dir_slash), "%.1024s", env->host_ctx->native_lib_dir);
             } else {
-                dmc_hle_log("D3D9", "WARN: adrenotools_open_libvulkan returned null; falling back to system Vulkan");
+                snprintf(lib_dir_slash, sizeof(lib_dir_slash), "%.1024s/", env->host_ctx->native_lib_dir);
+            }
+
+            bool loaded = false;
+            if (g_d3d.vk_driver_mode == DMC_VK_DRIVER_CUSTOM &&
+                g_d3d.vk_custom_dir[0] && g_d3d.vk_custom_name[0]) {
+                char custom_dir_slash[1040];
+                size_t clen = strlen(g_d3d.vk_custom_dir);
+                if (clen > 0 && g_d3d.vk_custom_dir[clen - 1] == '/') {
+                    snprintf(custom_dir_slash, sizeof(custom_dir_slash), "%.1024s", g_d3d.vk_custom_dir);
+                } else {
+                    snprintf(custom_dir_slash, sizeof(custom_dir_slash), "%.1024s/", g_d3d.vk_custom_dir);
+                }
+                if (access("/dev/kgsl-3d0", R_OK | W_OK) != 0) {
+                    dmc_hle_log("D3D9", "WARN: /dev/kgsl-3d0 not accessible; attempting custom Adrenotools driver anyway");
+                }
+                loaded = try_adrenotools_load(lib_dir_slash, custom_dir_slash,
+                                              g_d3d.vk_custom_name, "Custom");
+                if (!loaded) {
+                    dmc_hle_log("D3D9", "WARN: Custom driver failed; falling back to bundled Turnip / System Vulkan");
+                }
+            }
+
+            if (!loaded && access("/dev/kgsl-3d0", R_OK | W_OK) == 0) {
+                loaded = try_adrenotools_load(lib_dir_slash, lib_dir_slash,
+                                              "libvulkan_turnip.so", "Bundled Mesa Turnip");
+            }
+            if (!loaded) {
                 unsetenv("DXVK_VK_GET_INSTANCE_PROC_ADDR");
+                dmc_hle_log("D3D9", "Using Android system libvulkan.so");
             }
         }
     }
@@ -382,6 +463,7 @@ static uint32_t alloc_proxy_locked(IUnknown* native, D3D9IfaceKind kind) {
     wr32(gva + 12u, PROXY_MAGIC);
 
     g_d3d.va_to_proxy[gva]     = entry;
+    bump_proxy_epoch_locked();
     g_d3d.ptr_to_proxy[native] = entry;
     g_d3d.stats.active_proxies = static_cast<uint32_t>(g_d3d.ptr_to_proxy.size());
     return gva;
@@ -402,6 +484,7 @@ static void evict_stale_proxy_locked(ProxyEntry* old, IUnknown* native, D3D9Ifac
     auto vit = g_d3d.va_to_proxy.find(old->guest_va);
     if (vit != g_d3d.va_to_proxy.end() && vit->second == old) {
         g_d3d.va_to_proxy.erase(vit);
+        bump_proxy_epoch_locked();
     }
     destroy_proxy_entry(old);
     g_d3d.stats.active_proxies = static_cast<uint32_t>(g_d3d.ptr_to_proxy.size());
@@ -449,11 +532,75 @@ static uint32_t wrap_native_iface(IUnknown* native, D3D9IfaceKind kind) {
     return alloc_proxy_locked(native, kind);
 }
 
+/* va -> ProxyEntry* cache in front of g_d3d.mutex + va_to_proxy. It is one shared,
+ * direct-mapped table guarded by a try-lock flag rather than a thread_local: TLS in
+ * this dlopen()ed library goes through the dynamic tlsdesc resolver on every access,
+ * which showed up next to lookup_proxy itself in simpleperf. Nearly every D3D call
+ * comes from the rendering thread, so the flag's cache line stays on its core; a
+ * caller that finds the flag taken just uses the locked map. Entries are only
+ * trusted for the epoch they were filled in (bumped on every insert/erase/clear). */
+#define PROXY_LCACHE_SIZE 64u
+struct ProxyLookupCache {
+    uint64_t    epoch = 0u;
+    uint32_t    va[PROXY_LCACHE_SIZE] = {};
+    ProxyEntry* e[PROXY_LCACHE_SIZE]  = {};
+};
+#if defined(__aarch64__)
+/* One cache per calling thread, found by the thread pointer register (TPIDR_EL0, a
+ * single mrs): no TLS resolver call and no atomic read-modify-write per lookup (the
+ * 0.7.8 shared try-lock cost ~2% of the rendering thread in __aarch64_swp4_acq). A
+ * slot is claimed once with a CAS and then only touched by its owner; a thread that
+ * reuses a dead thread's pointer inherits a slot nobody else uses any more. */
+#define PROXY_LCACHE_THREADS 4u
+static ProxyLookupCache       g_proxy_lcache[PROXY_LCACHE_THREADS];
+static std::atomic<uintptr_t> g_proxy_lcache_owner[PROXY_LCACHE_THREADS];
+static inline ProxyLookupCache* proxy_lcache_mine() {
+    const uintptr_t self = reinterpret_cast<uintptr_t>(__builtin_thread_pointer());
+    for (uint32_t i = 0u; i < PROXY_LCACHE_THREADS; ++i) {
+        if (g_proxy_lcache_owner[i].load(std::memory_order_relaxed) == self) return &g_proxy_lcache[i];
+    }
+    for (uint32_t i = 0u; i < PROXY_LCACHE_THREADS; ++i) {
+        uintptr_t expect = 0u;
+        if (g_proxy_lcache_owner[i].compare_exchange_strong(expect, self, std::memory_order_acq_rel)) {
+            return &g_proxy_lcache[i];
+        }
+    }
+    return nullptr;   /* more D3D threads than slots: use the locked map */
+}
+#else
+static thread_local ProxyLookupCache t_proxy_lcache;
+static inline ProxyLookupCache* proxy_lcache_mine() { return &t_proxy_lcache; }
+#endif
+
+static inline uint32_t proxy_lcache_slot(uint32_t va) {
+    return (va * 0x9E3779B1u) >> 26;   /* top 6 bits: 64 slots */
+}
+
 static ProxyEntry* lookup_proxy(uint32_t guest_va) {
     if (!guest_va) return nullptr;
-    std::lock_guard<std::mutex> lk(g_d3d.mutex);
-    auto it = g_d3d.va_to_proxy.find(guest_va);
-    return (it != g_d3d.va_to_proxy.end()) ? it->second : nullptr;
+    const uint32_t slot = proxy_lcache_slot(guest_va);
+    ProxyLookupCache* pc = proxy_lcache_mine();
+    if (pc && pc->va[slot] == guest_va &&
+        pc->epoch == g_proxy_map_epoch.load(std::memory_order_acquire)) {
+        return pc->e[slot];
+    }
+    ProxyEntry* found = nullptr;
+    uint64_t    epoch = 0u;
+    {
+        std::lock_guard<std::mutex> lk(g_d3d.mutex);
+        auto it = g_d3d.va_to_proxy.find(guest_va);
+        found = (it != g_d3d.va_to_proxy.end()) ? it->second : nullptr;
+        epoch = g_proxy_map_epoch.load(std::memory_order_relaxed); /* stable while locked */
+    }
+    if (found && pc) {
+        if (pc->epoch != epoch) {
+            *pc = ProxyLookupCache{};
+            pc->epoch = epoch;
+        }
+        pc->va[slot] = guest_va;
+        pc->e[slot]  = found;
+    }
+    return found;
 }
 
 template <typename T>
@@ -812,6 +959,7 @@ static void com_Release(CPU* c) {
                     g_d3d.ptr_to_proxy.erase(pit);
                 }
                 g_d3d.va_to_proxy.erase(it);
+                bump_proxy_epoch_locked();
                 destroy_proxy_entry(cur);
                 g_d3d.stats.active_proxies = static_cast<uint32_t>(g_d3d.ptr_to_proxy.size());
             } else if (cur->guest_refs == 0u && !cur->retired) {
@@ -840,6 +988,7 @@ static void com_Release(CPU* c) {
                         oit->second->generation == oldest.second && oit->second->retired) {
                         ProxyEntry* old_p = oit->second;
                         g_d3d.va_to_proxy.erase(oit);
+                        bump_proxy_epoch_locked();
                         destroy_proxy_entry(old_p);
                     }
                 }
@@ -1859,12 +2008,46 @@ static void q_Issue(CPU* c) {
     auto* q = unwrap<IDirect3DQuery9>(hle_arg(c, 1));
     hle_ret_stdcall(c, 2, q ? static_cast<uint32_t>(q->Issue(hle_arg(c, 2))) : static_cast<uint32_t>(D3DERR_INVALIDCALL));
 }
+/* [PERF] time the guest spends re-polling a query that is not ready yet (S_FALSE),
+ * i.e. the render thread waiting for the GPU; measured from the first S_FALSE on a
+ * query to its next non-S_FALSE result on the same thread. */
+static std::atomic<uint64_t> g_query_wait_us{0};
+static std::atomic<uint32_t> g_query_wait_polls{0};
+static thread_local IDirect3DQuery9* t_poll_query    = nullptr;
+static thread_local uint64_t         t_poll_start_us = 0u;
+static thread_local uint32_t         t_poll_count    = 0u;
+static uint64_t bridge_now_us() {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+}
 static void q_GetData(CPU* c) {
     auto* q = unwrap<IDirect3DQuery9>(hle_arg(c, 1));
     uint32_t data_va = hle_arg(c, 2), sz = hle_arg(c, 3), fl = hle_arg(c, 4);
     HRESULT hr = q ? q->GetData(data_va ? guest_ptr(data_va) : nullptr, sz, fl) : D3DERR_INVALIDCALL;
+    if (hr == S_FALSE) {
+        g_query_wait_polls.fetch_add(1u, std::memory_order_relaxed);
+        if (t_poll_query != q) {
+            t_poll_query    = q;
+            t_poll_start_us = bridge_now_us();
+            t_poll_count    = 0u;
+        }
+#ifndef _WIN32   /* Windows sleeps >= ~1 ms (timer resolution): keep host runs as they were */
+        else if (++t_poll_count >= 64u) {
+            /* UE3 spins on GetData until the GPU answers: up to ~7M polls/s, the
+             * rendering thread at 99% in GPU-bound scenes, heating the big cores
+             * into thermal throttling. Past 64 back-to-back misses on the same
+             * query, give the core away for ~50 us per poll; the result is
+             * unchanged and arrives at most one short sleep later. */
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+        }
+#endif
+    } else if (q && t_poll_query == q) {
+        g_query_wait_us.fetch_add(bridge_now_us() - t_poll_start_us, std::memory_order_relaxed);
+        t_poll_query = nullptr;
+    }
     hle_ret_stdcall(c, 4, static_cast<uint32_t>(hr));
 }
+
 
 /* =========================================================================
  * IDirect3DDevice9 (119 Methods: Slots 3..118)
@@ -1986,6 +2169,19 @@ static void dev_Reset(CPU* c) {
     dmc_hle_log("D3D9", "Reset(%ux%u) -> hr=0x%08X", pp.BackBufferWidth, pp.BackBufferHeight, static_cast<uint32_t>(hr));
     hle_ret_stdcall(c, 2, static_cast<uint32_t>(hr));
 }
+static std::atomic<uint64_t> g_present_us_total{0};
+static std::atomic<uint32_t> g_present_us_max{0};
+static std::atomic<uint32_t> g_present_timed{0};
+
+__attribute__((unused)) static void note_present_time_us(uint64_t us) {
+    uint32_t u = us > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(us);
+    g_present_us_total.fetch_add(us, std::memory_order_relaxed);
+    g_present_timed.fetch_add(1u, std::memory_order_relaxed);
+    uint32_t prev = g_present_us_max.load(std::memory_order_relaxed);
+    while (u > prev && !g_present_us_max.compare_exchange_weak(prev, u, std::memory_order_relaxed)) {
+    }
+}
+
 static void dev_Present(CPU* c) {
     auto* d = unwrap<IDirect3DDevice9>(hle_arg(c, 1));
     uint32_t sr = hle_arg(c, 2), dr = hle_arg(c, 3), dst_w = hle_arg(c, 4);
@@ -2049,8 +2245,10 @@ static void dev_Present(CPU* c) {
                 sr ? reinterpret_cast<const RECT*>(guest_ptr(sr)) : nullptr,
                 nullptr,
                 hw, nullptr);
-            auto dt_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            auto dt_us = std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - t0).count();
+            note_present_time_us(dt_us > 0 ? static_cast<uint64_t>(dt_us) : 0u);
+            long long dt_ms = static_cast<long long>(dt_us / 1000);
             if (dt_ms >= 2000) {
                 dmc_hle_log("D3D9", "WARN: Present #%u took %lld ms (hr=0x%08X)",
                             pnum, static_cast<long long>(dt_ms), static_cast<uint32_t>(hr));
@@ -3120,8 +3318,30 @@ void dmc_d3d9_set_cache_dir(const char* cache_dir) {
 }
 
 void dmc_d3d9_set_vulkan_driver(const char* driver_so_path) {
+    std::lock_guard<std::mutex> lk(g_d3d.mutex);
     if (!driver_so_path) { g_d3d.vk_driver[0] = '\0'; return; }
     snprintf(g_d3d.vk_driver, sizeof(g_d3d.vk_driver), "%s", driver_so_path);
+}
+
+void dmc_d3d9_set_vulkan_driver_mode(int mode, const char* custom_dir, const char* custom_so_name) {
+    std::lock_guard<std::mutex> lk(g_d3d.mutex);
+    if (mode < DMC_VK_DRIVER_BUNDLED_TURNIP || mode > DMC_VK_DRIVER_CUSTOM) {
+        mode = DMC_VK_DRIVER_BUNDLED_TURNIP;
+    }
+    g_d3d.vk_driver_mode = mode;
+    if (mode == DMC_VK_DRIVER_CUSTOM && custom_dir && custom_dir[0] &&
+        custom_so_name && custom_so_name[0]) {
+        snprintf(g_d3d.vk_custom_dir, sizeof(g_d3d.vk_custom_dir), "%s", custom_dir);
+        snprintf(g_d3d.vk_custom_name, sizeof(g_d3d.vk_custom_name), "%s", custom_so_name);
+    } else {
+        if (mode == DMC_VK_DRIVER_CUSTOM) {
+            g_d3d.vk_driver_mode = DMC_VK_DRIVER_BUNDLED_TURNIP;
+        }
+        g_d3d.vk_custom_dir[0]  = '\0';
+        g_d3d.vk_custom_name[0] = '\0';
+    }
+    dmc_hle_log("D3D9", "Configured Vulkan driver mode=%d dir='%s' lib='%s'",
+                g_d3d.vk_driver_mode, g_d3d.vk_custom_dir, g_d3d.vk_custom_name);
 }
 
 void dmc_d3d9_set_stop_after_presents(uint32_t max_presents, const char* capture_bmp_path) {
@@ -3143,6 +3363,22 @@ void dmc_d3d9_set_first_present_cb(void (*cb)(void)) {
     g_d3d.first_present_cb = cb;
 }
 
+void dmc_d3d9_take_query_wait(uint64_t* wait_us, uint32_t* polls) {
+    uint64_t w = g_query_wait_us.exchange(0u, std::memory_order_relaxed);
+    uint32_t n = g_query_wait_polls.exchange(0u, std::memory_order_relaxed);
+    if (wait_us) *wait_us = w;
+    if (polls)   *polls   = n;
+}
+
+void dmc_d3d9_take_present_timing(uint64_t* total_us, uint32_t* max_us, uint32_t* count) {
+    uint64_t t = g_present_us_total.exchange(0u, std::memory_order_relaxed);
+    uint32_t m = g_present_us_max.exchange(0u, std::memory_order_relaxed);
+    uint32_t n = g_present_timed.exchange(0u, std::memory_order_relaxed);
+    if (total_us) *total_us = t;
+    if (max_us)   *max_us   = m;
+    if (count)    *count    = n;
+}
+
 void dmc_d3d9_get_stats(dmc_d3d9_stats_t* out) {
     if (!out) return;
     std::lock_guard<std::mutex> lk(g_d3d.mutex);
@@ -3156,6 +3392,7 @@ void dmc_d3d9_shutdown(void) {
         delete kv.second;
     }
     g_d3d.va_to_proxy.clear();
+    bump_proxy_epoch_locked();
     g_d3d.ptr_to_proxy.clear();
     g_d3d.retired_proxies.clear();
     g_d3d.next_proxy_gen       = 0u;

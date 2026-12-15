@@ -7,9 +7,17 @@
     <string name="cd_game_logo">Game logo from your DmC install</string>
     <string name="chip_arch">ARM64</string>
     <string name="chip_vulkan">VULKAN • TURNIP</string>
+    <string name="chip_vulkan_system">VULKAN • SYSTEM</string>
+    <string name="chip_vulkan_custom">VULKAN • CUSTOM</string>
     <string name="chip_version_fmt">v%1$s</string>
     <string name="section_game_folder">Game Folder</string>
     <string name="section_graphics">Graphics</string>
+    <string name="section_driver">GPU Driver (Vulkan)</string>
+    <string name="label_vulkan_driver">Active Vulkan Driver</string>
+    <string name="btn_add_driver">+ Add Driver (.zip)</string>
+    <string name="btn_remove_driver">Remove</string>
+    <string name="status_importing_driver">Extracting and validating custom driver .zip…</string>
+    <string name="hint_custom_driver">Import Turnip / Adreno driver .zip packages (multiple supported). The selected driver loads automatically when you press START.</string>
     <string name="section_options">Controls &amp; Options</string>
     <string name="section_device">Device</string>
     <string name="gamepad_touch">🎮 No controller detected — native 1-tap touch combat HUD will be used.</string>
@@ -33,6 +41,9 @@
     <string name="label_preset">Graphics Preset</string>
     <string name="label_fps_cap">Framerate Cap</string>
     <string name="chk_skip_movies">Skip Intro Movies (-nomovie)</string>
+    <string name="camera_sens_label">Camera Swipe Sensitivity</string>
+    <string name="camera_sens_value">%1$d.%2$dx</string>
+    <string name="camera_sens_hint">Right-side swipe speed for turning the camera (0.3x to 3.0x, default 1.0x)</string>
     <string name="chk_toggle_stances">1-Tap Angel/Demon Combo Flow (chain Heavy &amp; Boost)</string>
     <string name="viewport_fmt">Game surface (landscape): %1$d × %2$d</string>
     <string name="btn_loading_stage_fmt">LOADING %1$d%%</string>
