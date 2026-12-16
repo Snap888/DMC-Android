@@ -25,37 +25,17 @@ typedef CRITICAL_SECTION aud_mutex_t;
 static inline void aud_lock_init(aud_mutex_t *m) { InitializeCriticalSection(m); }
 static inline void aud_lock(aud_mutex_t *m)      { EnterCriticalSection(m); }
 static inline void aud_unlock(aud_mutex_t *m)    { LeaveCriticalSection(m); }
-static uint64_t aud_now_ns(void) {
-    LARGE_INTEGER f, q;
-    QueryPerformanceFrequency(&f);
-    QueryPerformanceCounter(&q);
-    return (uint64_t)((double)q.QuadPart * 1e9 / (double)f.QuadPart);
-}
 #else
 #include <pthread.h>
 typedef pthread_mutex_t aud_mutex_t;
 static inline void aud_lock_init(aud_mutex_t *m) { pthread_mutex_init(m, NULL); }
 static inline void aud_lock(aud_mutex_t *m)      { pthread_mutex_lock(m); }
 static inline void aud_unlock(aud_mutex_t *m)    { pthread_mutex_unlock(m); }
-static uint64_t aud_now_ns(void) {
-#if defined(__aarch64__)
-    static uint64_t s_cntfrq = 0ULL;
-    uint64_t freq = s_cntfrq;
-    if (__builtin_expect(freq == 0ULL, 0)) {
-        __asm__ __volatile__("mrs %0, cntfrq_el0" : "=r"(freq));
-        if (freq > 0ULL) s_cntfrq = freq;
-    }
-    if (__builtin_expect(freq > 0ULL, 1)) {
-        uint64_t ticks = 0ULL;
-        __asm__ __volatile__("mrs %0, cntvct_el0" : "=r"(ticks));
-        return (uint64_t)(((__uint128_t)ticks * 1000000000ULL) / freq);
-    }
 #endif
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+
+static inline uint64_t aud_now_ns(void) {
+    return dmc_guest_mono_ns();
 }
-#endif
 
 #ifdef __ANDROID__
 #include <dlfcn.h>
@@ -158,11 +138,13 @@ static void aud_render_bus(float *ring, uint32_t ring_samples,
     uint32_t avail_frames = (w - r) / AUD_CHANNELS;
 
     if (paused) {
-        /* Smoothly ramp last sample to zero while paused without consuming ring */
+        /* Smoothly ramp last sample to zero over up to AUD_FADE_FRAMES (64 frames)
+         * while paused without consuming ring or triggering underruns. */
+        uint32_t fade_len = num_frames < AUD_FADE_FRAMES ? num_frames : AUD_FADE_FRAMES;
         for (uint32_t f = 0; f < num_frames; ++f) {
             float sl = 0.0f, sr = 0.0f;
-            if (f < AUD_FADE_FRAMES && (st->last_l != 0.0f || st->last_r != 0.0f)) {
-                float k = (float)(AUD_FADE_FRAMES - 1u - f) / (float)AUD_FADE_FRAMES;
+            if (f < fade_len && (st->last_l != 0.0f || st->last_r != 0.0f)) {
+                float k = (float)(fade_len - 1u - f) / (float)fade_len;
                 sl = st->last_l * k;
                 sr = st->last_r * k;
             }
@@ -362,15 +344,16 @@ static aaudio_data_callback_result_t aaudio_callback(AAudioStream *stream,
     }
 
     uint32_t burst_f = __atomic_load_n(&g_aaudio_burst_frames, __ATOMIC_RELAXED);
+    int eng_paused   = dmc_engine_is_paused();
 
     /* Bus 0: Wwise DirectSound8 / XAudio2 */
     aud_render_bus(g_ring, AUD_RING_SAMPLES, &g_ring_r, &g_ring_w,
-                   &g_bus_state[0], AUD_BUS0_PRIME_FRAMES, burst_f, 3u, 0, 0,
+                   &g_bus_state[0], AUD_BUS0_PRIME_FRAMES, burst_f, 3u, eng_paused, 0,
                    out, nframes, 0);
     __atomic_store_n(&g_bus0_underruns, g_bus_state[0].underruns, __ATOMIC_RELAXED);
 
     /* Bus 1: Bink Movie Audio (summed onto Bus 0 with smooth clamping) */
-    int bink_paused = __atomic_load_n(&g_bink_paused, __ATOMIC_ACQUIRE);
+    int bink_paused = __atomic_load_n(&g_bink_paused, __ATOMIC_ACQUIRE) || eng_paused;
     int bink_eof    = __atomic_load_n(&g_bink_eof, __ATOMIC_ACQUIRE);
     aud_render_bus(g_bink_ring, AUD_BINK_RING_SAMPLES, &g_bink_ring_r, &g_bink_ring_w,
                    &g_bus_state[1], AUD_BUS1_PRIME_FRAMES, burst_f, 4u, bink_paused, bink_eof,
@@ -776,11 +759,12 @@ void dmc_audio_host_render_mix(float *out_lr, uint32_t num_frames) {
     uint32_t burst_f = __atomic_load_n(&g_ds_demand_pacing, __ATOMIC_ACQUIRE)
                      ? __atomic_load_n(&g_ds_sim_burst_frames, __ATOMIC_RELAXED)
                      : 0u;
+    int eng_paused = dmc_engine_is_paused();
     aud_render_bus(g_ring, AUD_RING_SAMPLES, &g_ring_r, &g_ring_w,
-                   &g_bus_state[0], AUD_BUS0_PRIME_FRAMES, burst_f, 3u, 0, 0,
+                   &g_bus_state[0], AUD_BUS0_PRIME_FRAMES, burst_f, 3u, eng_paused, 0,
                    out_lr, num_frames, 0);
     __atomic_store_n(&g_bus0_underruns, g_bus_state[0].underruns, __ATOMIC_RELAXED);
-    int bink_paused = __atomic_load_n(&g_bink_paused, __ATOMIC_ACQUIRE);
+    int bink_paused = __atomic_load_n(&g_bink_paused, __ATOMIC_ACQUIRE) || eng_paused;
     int bink_eof    = __atomic_load_n(&g_bink_eof, __ATOMIC_ACQUIRE);
     aud_render_bus(g_bink_ring, AUD_BINK_RING_SAMPLES, &g_bink_ring_r, &g_bink_ring_w,
                    &g_bus_state[1], AUD_BUS1_PRIME_FRAMES, burst_f, 4u, bink_paused, bink_eof,
@@ -911,6 +895,10 @@ static uint32_t ds_compute_demand_play_pos(ds_buf_t *b, uint32_t queued_frames,
     if (target_frames > AUD_RING_FRAMES / 2u) target_frames = AUD_RING_FRAMES / 2u;
     if (out_target) *out_target = target_frames;
 
+    if (__builtin_expect(dmc_engine_is_paused() != 0, 0)) {
+        return b->play_cur;
+    }
+
     uint32_t deficit_frames = (queued_frames < target_frames) ? (target_frames - queued_frames) : 0u;
     uint32_t deficit_bytes  = deficit_frames * align;
     uint32_t max_ahead      = (b->buf_bytes * 3u) / 4u;
@@ -987,6 +975,9 @@ static void dsb_GetCaps(CPU *c) {
     hle_ret_stdcall(c, 2, 0u);
 }
 static void dsb_GetCurrentPosition(CPU *c) {
+    /* Park Wwise audio thread at 0% CPU while paused — strictly OUTSIDE g_aud_mtx! */
+    dmc_engine_pause_safepoint();
+
     uint32_t self = hle_arg(c, 1), pplay = hle_arg(c, 2), pwrite = hle_arg(c, 3);
     uint32_t play = 0u, write = 0u;
     int log_cb_active = 0, log_stats = 0;

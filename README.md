@@ -1,6 +1,6 @@
 # DmC: Devil May Cry — Android Native Port (Static Recompilation)
 
-> **v0.7.11** · `arm64-v8a` · Vulkan
+> **v0.7.12** · `arm64-v8a` · Vulkan
 
 An unofficial, fan-made project that runs the **PC (Win32) version of DmC: Devil May Cry** natively on Android phones.
 The original x86-32 game code is **statically recompiled** ahead of time into C and compiled for ARM64; there is
@@ -34,14 +34,14 @@ Captured on a POCO F3 (Snapdragon 870) with the built-in FPS counter on.
 
 ## Status
 
-Playable up to Mission 2 on the test device, with no crashes in long sessions.
+Playable well into the campaign (verified through **Mission 7**) on the test device, with clean audio and stable thermals.
 
 | | |
 |---|---|
 | Test device | POCO F3 (Snapdragon 870 / Adreno 650, Android 13) |
-| Longest verified session | 17 min 51 s in Mission 2, 0 crashes, 11 autosaves |
-| Frame rate | ~60 FPS menus · ~28 FPS cutscenes · ~22–47 FPS 3D gameplay (varies with combat load & thermals) |
-| Video / audio | Bink cutscenes (FFmpeg), Wwise audio via AAudio |
+| Verified progression | Tested through **Mission 7 (`CH7_Main.upk`)** incl. heavy boss arenas, 17m 51s Mission 2 soak, 11+ autosaves |
+| Frame rate (Ultra Perf 540p) | **~59.4 FPS** menus · **30 FPS** cutscenes · **34–59 FPS** 3D combat (**~39–47 FPS** typical, **30–41 FPS** heavy boss) |
+| Video / audio | Bink cutscenes (FFmpeg), Wwise audio via AAudio (`0` underruns in Mission 7 combat) |
 | Physics | PhysX 2.8.4 + APEX cloth working |
 | GPU drivers | Bundled Mesa 26 Turnip, System Vulkan, or custom imported `.zip` drivers (`libadrenotools`) |
 | DLC | All 6 DLC packages detected and loaded |
@@ -49,13 +49,11 @@ Playable up to Mission 2 on the test device, with no crashes in long sessions.
 ### Not yet verified / known limitations
 
 - **Bloody Palace** and **Vergil's Downfall** have not been played through on device yet.
-- 3D combat performance has been substantially boosted in **`v0.7.11`** (NEON/registerized `NTJobCode` + 18 hot UE3 render/skinning/math TUs, fused NEON Wwise Vorbis/DSP, ARM64 `cntvct_el0` timers, D3D9 redundant-state filtering, and optional Ultra Performance 540p / Performance Boost modes); sustained heavy combat thermals continue to be tuned.
-- Primarily tested on Adreno 650 (POCO F3). Other Adreno GPUs can now try custom Turnip `.zip` drivers or **System Vulkan** from the launcher. Non-Adreno GPUs (Mali, PowerVR, Xclipse) are untested and Helio / low-end Dimensity devices likely will not work.
-- The touch HUD switches to the menu layout automatically on the front-end and after you open the pause menu.
+- Primarily tested on Adreno 650 (POCO F3). Other Adreno GPUs can try custom Turnip `.zip` drivers or **System Vulkan** from the launcher. Non-Adreno GPUs (Mali, PowerVR, Xclipse) are untested and Helio / low-end Dimensity devices likely will not work.
+- The touch HUD switches to the menu layout automatically on the front-end and after you open the in-game pause menu.
   Real-time (in-engine) cutscenes keep the combat layout; use **Pause (Start)** to skip them.
 - Controller vibration (`XInputSetState`) is not implemented yet.
 - Minor bug: Dante sometimes gets stuck in a crouch position and cannot move — press attack or jump to unstick (fix planned).
-- Touch control layout/opacity customization UI coming soon.
 
 
 ---
@@ -74,11 +72,12 @@ Playable up to Mission 2 on the test device, with no crashes in long sessions.
   - Frame-rate cap (60 / 30 / uncapped), camera swipe sensitivity slider (`0.3x–3.0x`), and option to skip intro movies
   - Device info card; game logo is read from your own copy of the game
 - **Landscape gameplay** with an immersive full-screen view, Android Game Mode support, and a live FPS counter.
-- **Context-aware touch controls**
+- **Context-aware touch controls & On-Screen HUD Editor**
   - *Combat layout* — virtual stick, velocity-based camera swipe, Angel/Demon wings (one-tap Angel Lift / Demon Pull),
-    sword, guns, dodge, heavy, jump, one-tap Angel/Demon attacks, Devil Trigger, weapon-cycle buttons.
+    sword, guns, dodge, heavy, jump, one-tap Angel/Demon attacks, Devil Trigger, top-center Pause & Menu (`☰`).
   - *Menu layout* — D-pad, A/B/X/Y buttons matching the on-screen prompts, LB/RB/LT/RT, Start/Back.
   - A mode chip lets you switch layouts manually at any time.
+  - **Native `GAME PAUSED` overlay & HUD Editor** — cleanly freezes the engine (clocks, worker threads, Bink pacing, and click-free AAudio fade) and lets you drag-reposition, resize, adjust opacity, and reset individual on-screen touch controls live.
 - **Physical controllers** — Bluetooth/USB gamepads work through XInput; the touch HUD hides automatically.
 - **Offline Steam stub** — a clean-room replacement for the Steam API (saves, stats, offline leaderboard submission on Mission Complete, and 6-DLC detection).
 - Saves, configs, custom drivers, shader caches and logs are stored in the app's private storage, never in the game folder.
@@ -183,6 +182,8 @@ Host test gates live in `tools/` and run on Windows against your own copy of the
 | `test_phase4_host` | Win32/CRT shims, boot up to `Direct3DCreate9` |
 | `test_phase5_host` | Direct3D 9 → DXVK bridge against real game shaders |
 | `test_phase6_host` / `test_phase6_live_gameplay` | Bink video, audio mixer, front-end menu and Mission 1 rendering |
+| `test_hot_fast_host` / `test_wwise_fast_host` | NEON/registerized hot UE3 & Wwise DSP A/B parity, x87 `fpu_cw` rounding & `NTAnim` regression |
+| `test_pause_host` | Native engine pause/freeze clock monotonicity, multi-thread safepoints, XInput clear, AAudio fade & Bink pacing |
 
 Build the live gameplay test with `python tools/build_phase6_host.py`.
 
@@ -237,8 +238,9 @@ Key design points:
 - [x] Portrait launcher, custom Vulkan/Turnip `.zip` driver manager, and context-aware touch HUD
 - [x] Touch camera swipe sensitivity setting & combat CPU/heap/sync optimization passes (`0.7.4`–`0.7.9`)
 - [x] Major 3D FPS & thermal optimization sprint (`0.7.11`): NEON/registerized `NTJobCode` + 18 hot UE3 TUs, fused NEON Wwise Vorbis/DSP, ARM64 `cntvct_el0` + D3D9 `DeviceStateCache`, Ultra Performance 540p & Performance Boost toggle
+- [x] Native `GAME PAUSED` engine-freeze overlay, live on-screen Touch HUD layout/scale/opacity editor, cleaner Combat HUD, and x87 `fpu_cw` rounding + Morpheme/NTAnim Mission 7 crash fix (`0.7.12`)
 - [ ] Verify Bloody Palace and Vergil's Downfall
-- [ ] Controller vibration, touch HUD opacity/size/layout customization
+- [ ] Controller vibration (`XInputSetState`)
 
 ---
 

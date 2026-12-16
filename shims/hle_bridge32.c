@@ -1,3 +1,9 @@
+#ifdef _WIN32
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0600
+#endif
+#endif
+
 #include "hle_bridge32.h"
 #include "d3d9_dxvk_bridge.h"
 #include "recomp_dispatch.h"
@@ -8,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -17,6 +24,13 @@ static inline void hle_lock_init(hle_mutex_t *m)    { InitializeCriticalSection(
 static inline void hle_lock_destroy(hle_mutex_t *m) { DeleteCriticalSection(m); }
 static inline void hle_lock(hle_mutex_t *m)         { EnterCriticalSection(m); }
 static inline void hle_unlock(hle_mutex_t *m)       { LeaveCriticalSection(m); }
+
+static SRWLOCK            g_pause_mu = SRWLOCK_INIT;
+static CONDITION_VARIABLE g_pause_cv = CONDITION_VARIABLE_INIT;
+static inline void pause_lock(void)           { AcquireSRWLockExclusive(&g_pause_mu); }
+static inline void pause_unlock(void)         { ReleaseSRWLockExclusive(&g_pause_mu); }
+static inline void pause_cond_wait(void)      { SleepConditionVariableSRW(&g_pause_cv, &g_pause_mu, INFINITE, 0); }
+static inline void pause_cond_broadcast(void) { WakeAllConditionVariable(&g_pause_cv); }
 #else
 #include <pthread.h>
 #include <sys/mman.h>
@@ -29,7 +43,228 @@ static inline void hle_lock_init(hle_mutex_t *m)    { pthread_mutex_init(m, NULL
 static inline void hle_lock_destroy(hle_mutex_t *m) { pthread_mutex_destroy(m); }
 static inline void hle_lock(hle_mutex_t *m)         { pthread_mutex_lock(m); }
 static inline void hle_unlock(hle_mutex_t *m)       { pthread_mutex_unlock(m); }
+
+static pthread_mutex_t g_pause_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_pause_cv = PTHREAD_COND_INITIALIZER;
+static inline void pause_lock(void)           { pthread_mutex_lock(&g_pause_mu); }
+static inline void pause_unlock(void)         { pthread_mutex_unlock(&g_pause_mu); }
+static inline void pause_cond_wait(void)      { pthread_cond_wait(&g_pause_cv, &g_pause_mu); }
+static inline void pause_cond_broadcast(void) { pthread_cond_broadcast(&g_pause_cv); }
 #endif
+
+/* =========================================================================
+ * Native Engine Freeze / Pause & Pause-Compensated Monotonic Guest Clock
+ * ========================================================================= */
+dmc_pause_state_t g_dmc_pause_state;
+
+void dmc_timer_init_once(void) {
+    if (__builtin_expect(__atomic_load_n(&g_dmc_pause_state.qpc_freq, __ATOMIC_ACQUIRE) != 0ULL, 1)) {
+        return;
+    }
+    pause_lock();
+    if (__atomic_load_n(&g_dmc_pause_state.qpc_freq, __ATOMIC_RELAXED) == 0ULL) {
+#ifdef _WIN32
+        LARGE_INTEGER li;
+        uint64_t f = (QueryPerformanceFrequency(&li) && li.QuadPart > 0)
+                     ? (uint64_t)li.QuadPart : 10000000ULL;
+        g_dmc_pause_state.ns_mult = 0ULL;
+        g_dmc_pause_state.ms_mult = 0ULL;
+        __atomic_store_n(&g_dmc_pause_state.qpc_freq, f, __ATOMIC_RELEASE);
+#elif defined(__aarch64__)
+        uint64_t f = 0ULL;
+        __asm__ __volatile__("mrs %0, cntfrq_el0" : "=r"(f));
+        if (f >= 1000ULL) {
+            g_dmc_pause_state.ns_mult = (uint64_t)(((((__uint128_t)1000000000ULL) << 32) + (f >> 1)) / f);
+            g_dmc_pause_state.ms_mult = (uint64_t)(((((__uint128_t)1000ULL) << 40) + (f >> 1)) / f);
+            __atomic_store_n(&g_dmc_pause_state.qpc_freq, f, __ATOMIC_RELEASE);
+        } else {
+            g_dmc_pause_state.ns_mult = 0ULL;
+            g_dmc_pause_state.ms_mult = 0ULL;
+            __atomic_store_n(&g_dmc_pause_state.qpc_freq, 1ULL, __ATOMIC_RELEASE);
+        }
+#else
+        g_dmc_pause_state.ns_mult = 0ULL;
+        g_dmc_pause_state.ms_mult = 0ULL;
+        __atomic_store_n(&g_dmc_pause_state.qpc_freq, 1000000000ULL, __ATOMIC_RELEASE);
+#endif
+    }
+    pause_unlock();
+}
+
+static inline uint64_t dmc_raw_qpc_ticks(void) {
+#ifdef _WIN32
+    LARGE_INTEGER li;
+    QueryPerformanceCounter(&li);
+    return (uint64_t)li.QuadPart;
+#elif defined(__aarch64__)
+    if (__builtin_expect(__atomic_load_n(&g_dmc_pause_state.qpc_freq, __ATOMIC_ACQUIRE) > 1ULL, 1)) {
+        uint64_t v;
+        __asm__ __volatile__("isb\n\tmrs %0, cntvct_el0" : "=r"(v));
+        return v;
+    }
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+#endif
+}
+
+static inline uint64_t dmc_ticks_to_ns(uint64_t ticks) {
+#ifdef _WIN32
+    uint64_t freq = __atomic_load_n(&g_dmc_pause_state.qpc_freq, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(freq == 0ULL, 0)) {
+        dmc_timer_init_once();
+        freq = __atomic_load_n(&g_dmc_pause_state.qpc_freq, __ATOMIC_ACQUIRE);
+    }
+#if defined(__SIZEOF_INT128__)
+    return (uint64_t)(((__uint128_t)ticks * 1000000000ULL) / freq);
+#else
+    return (ticks / freq) * 1000000000ULL + ((ticks % freq) * 1000000000ULL) / freq;
+#endif
+#elif defined(__aarch64__)
+    uint64_t freq = __atomic_load_n(&g_dmc_pause_state.qpc_freq, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(freq > 1ULL, 1)) {
+        return (uint64_t)(((__uint128_t)ticks * g_dmc_pause_state.ns_mult) >> 32);
+    }
+    return ticks;
+#else
+    return ticks;
+#endif
+}
+
+static inline uint32_t dmc_ticks_to_ms(uint64_t ticks) {
+#if !defined(_WIN32) && defined(__aarch64__)
+    uint64_t freq = __atomic_load_n(&g_dmc_pause_state.qpc_freq, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(freq > 1ULL, 1)) {
+        return (uint32_t)(((__uint128_t)ticks * g_dmc_pause_state.ms_mult) >> 40);
+    }
+    return (uint32_t)(ticks / 1000000ULL);
+#else
+    return (uint32_t)(dmc_ticks_to_ns(ticks) / 1000000ULL);
+#endif
+}
+
+uint64_t dmc_guest_qpc_freq(void) {
+    dmc_timer_init_once();
+    uint64_t f = __atomic_load_n(&g_dmc_pause_state.qpc_freq, __ATOMIC_ACQUIRE);
+    return (f > 1ULL) ? f : 1000000000ULL;
+}
+
+uint64_t dmc_guest_qpc_ticks(void) {
+    dmc_timer_init_once();
+    for (;;) {
+        uint32_t s1 = __atomic_load_n(&g_dmc_pause_state.seq, __ATOMIC_ACQUIRE);
+        if (__builtin_expect((s1 & 1u) != 0u, 0)) continue;
+        int      p     = __atomic_load_n(&g_dmc_pause_state.paused, __ATOMIC_RELAXED);
+        uint64_t accum = __atomic_load_n(&g_dmc_pause_state.accum_ticks, __ATOMIC_RELAXED);
+        uint64_t val;
+        if (__builtin_expect(p == 0, 1)) {
+            uint64_t raw = dmc_raw_qpc_ticks();
+            val = (raw >= accum) ? (raw - accum) : 0ULL;
+        } else {
+            uint64_t st = __atomic_load_n(&g_dmc_pause_state.start_ticks, __ATOMIC_RELAXED);
+            val = (st >= accum) ? (st - accum) : 0ULL;
+        }
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        uint32_t s2 = __atomic_load_n(&g_dmc_pause_state.seq, __ATOMIC_ACQUIRE);
+        if (__builtin_expect(s1 == s2, 1)) return val;
+    }
+}
+
+uint64_t dmc_guest_mono_ns(void) {
+    return dmc_ticks_to_ns(dmc_guest_qpc_ticks());
+}
+
+uint32_t dmc_guest_tick_ms(void) {
+    return dmc_ticks_to_ms(dmc_guest_qpc_ticks());
+}
+
+static uint64_t dmc_engine_paused_ticks_native(int has_raw, uint64_t raw_now) {
+    dmc_timer_init_once();
+    for (;;) {
+        uint32_t s1 = __atomic_load_n(&g_dmc_pause_state.seq, __ATOMIC_ACQUIRE);
+        if (__builtin_expect((s1 & 1u) != 0u, 0)) continue;
+        int      p     = __atomic_load_n(&g_dmc_pause_state.paused, __ATOMIC_RELAXED);
+        uint64_t accum = __atomic_load_n(&g_dmc_pause_state.accum_ticks, __ATOMIC_RELAXED);
+        uint64_t total = accum;
+        if (__builtin_expect(p != 0, 0)) {
+            uint64_t st  = __atomic_load_n(&g_dmc_pause_state.start_ticks, __ATOMIC_RELAXED);
+            uint64_t raw = has_raw ? raw_now : dmc_raw_qpc_ticks();
+            if (raw > st) total += (raw - st);
+        }
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        uint32_t s2 = __atomic_load_n(&g_dmc_pause_state.seq, __ATOMIC_ACQUIRE);
+        if (__builtin_expect(s1 == s2, 1)) return total;
+    }
+}
+
+uint64_t dmc_engine_paused_ns(void) {
+    return dmc_ticks_to_ns(dmc_engine_paused_ticks_native(0, 0ULL));
+}
+
+uint64_t dmc_engine_paused_qpc_ticks(uint64_t raw_now, uint64_t freq) {
+    uint64_t native_freq = dmc_guest_qpc_freq();
+    if (freq == 0ULL || freq == native_freq) {
+        return dmc_engine_paused_ticks_native(raw_now != 0ULL, raw_now);
+    }
+    uint64_t ns = dmc_engine_paused_ns();
+#if defined(__SIZEOF_INT128__)
+    return (uint64_t)(((__uint128_t)ns * freq) / 1000000000ULL);
+#else
+    return (ns / 1000000000ULL) * freq + ((ns % 1000000000ULL) * freq) / 1000000000ULL;
+#endif
+}
+
+void dmc_engine_set_paused(int paused) {
+    int want = paused ? 1 : 0;
+    dmc_timer_init_once();
+
+    pause_lock();
+    int cur = __atomic_load_n(&g_dmc_pause_state.paused, __ATOMIC_RELAXED);
+    if (want == cur) {
+        pause_unlock();
+        return;
+    }
+
+    uint32_t seq = __atomic_load_n(&g_dmc_pause_state.seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_dmc_pause_state.seq, seq + 1u, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+
+    uint64_t now = dmc_raw_qpc_ticks();
+    uint64_t accum_after = __atomic_load_n(&g_dmc_pause_state.accum_ticks, __ATOMIC_RELAXED);
+    if (want) {
+        __atomic_store_n(&g_dmc_pause_state.start_ticks, now, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_dmc_pause_state.paused, 1, __ATOMIC_RELEASE);
+    } else {
+        uint64_t st    = __atomic_load_n(&g_dmc_pause_state.start_ticks, __ATOMIC_RELAXED);
+        uint64_t delta = (now > st) ? (now - st) : 0ULL;
+        accum_after += delta;
+        __atomic_store_n(&g_dmc_pause_state.accum_ticks, accum_after, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_dmc_pause_state.start_ticks, 0ULL, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_dmc_pause_state.paused, 0, __ATOMIC_RELEASE);
+    }
+
+    __atomic_store_n(&g_dmc_pause_state.seq, seq + 2u, __ATOMIC_RELEASE);
+    if (!want) {
+        pause_cond_broadcast();
+    }
+    pause_unlock();
+
+    dmc_hle_log("PAUSE", "Engine %s (accum_paused=%.1fms)",
+                want ? "PAUSED" : "RESUMED",
+                (double)dmc_ticks_to_ns(accum_after) / 1e6);
+}
+
+void dmc_engine_pause_safepoint_slow(void) {
+    pause_lock();
+    while (__atomic_load_n(&g_dmc_pause_state.paused, __ATOMIC_ACQUIRE) != 0) {
+        pause_cond_wait();
+    }
+    pause_unlock();
+}
 
 /* =========================================================================
  * Static Registry & Direct O(1) Sentinel Slot Table
@@ -737,6 +972,8 @@ int dmc_hle_init(dmc_guest_arena_t *arena,
     g_com_committed = COM_ARENA_START;
 
     hle_lock_init(&g_hle_lock);
+    dmc_timer_init_once();
+    dmc_engine_set_paused(0);
     g_hle_ready = 1;
 
     g_env.arena    = arena;
@@ -859,6 +1096,7 @@ int dmc_hle_bind_arena(void) {
 }
 
 void dmc_hle_shutdown(void) {
+    dmc_engine_set_paused(0);
     if (!g_hle_ready) return;
     dmc_bink_shutdown();
     dmc_d3d9_shutdown();

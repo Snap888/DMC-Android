@@ -396,6 +396,14 @@ static void u32_GetKeyboardState(CPU *c) {
     if (dst) memset(guest_ptr(dst), 0, 256u);
     hle_ret_stdcall(c, 1, 1u);
 }
+static void u32_PeekMessageW(CPU *c) {
+    dmc_engine_pause_safepoint();
+    hle_ret_stdcall(c, 5, 0u);
+}
+static void u32_GetMessageW(CPU *c) {
+    dmc_engine_pause_safepoint();
+    hle_ret_stdcall(c, 4, 0u);
+}
 
 /* Generic exact-arg stdcall stubs */
 static void u_s0_0(CPU *c) { hle_ret_stdcall(c, 0, 0u); }
@@ -500,8 +508,8 @@ static const dmc_hle_reg_entry_t k_user32_gdi32_table[] = {
     { "user32.dll", "EnumDisplaySettingsW",        u32_EnumDisplaySettingsW },
     { "user32.dll", "EnumDisplayDevicesA",         u32_EnumDisplayDevicesA },
     { "user32.dll", "ChangeDisplaySettingsW",      u_s2_0 },
-    { "user32.dll", "PeekMessageW",                u_s5_0 },
-    { "user32.dll", "GetMessageW",                 u_s4_0 },
+    { "user32.dll", "PeekMessageW",                u32_PeekMessageW },
+    { "user32.dll", "GetMessageW",                 u32_GetMessageW },
     { "user32.dll", "TranslateMessage",            u_s1_1 },
     { "user32.dll", "DispatchMessageW",            u_s1_0 },
     { "user32.dll", "DefWindowProcW",              u_s4_0 },

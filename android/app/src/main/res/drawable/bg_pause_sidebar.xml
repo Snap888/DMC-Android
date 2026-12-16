@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Main translucent dark obsidian body -->
+    <item android:left="3dp" android:right="1dp">
+        <shape android:shape="rectangle">
+            <gradient
+                android:angle="270"
+                android:startColor="#F00B0C14"
+                android:centerColor="#E810111A"
+                android:endColor="#F0090A10" />
+        </shape>
+    </item>
+    <!-- Left 3dp Rebellion Crimson accent bar -->
+    <item android:width="3dp" android:gravity="left|fill_vertical">
+        <shape android:shape="rectangle">
+            <gradient
+                android:angle="270"
+                android:startColor="#FFFF4054"
+                android:centerColor="@color/accent_crimson"
+                android:endColor="@color/accent_crimson_dark" />
+        </shape>
+    </item>
+    <!-- Subtle right hairline border -->
+    <item android:width="1dp" android:gravity="right|fill_vertical">
+        <shape android:shape="rectangle">
+            <solid android:color="#55D62839" />
+        </shape>
+    </item>
+</layer-list>

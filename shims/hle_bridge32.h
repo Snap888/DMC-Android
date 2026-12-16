@@ -120,6 +120,48 @@ int  dmc_vfs_resolve_write_path(const char *win_path_utf8, char *out_host_path, 
 void dmc_vfs_get_cwd(char *out, size_t cap);
 void dmc_vfs_set_cwd(const char *new_cwd);
 
+/* =========================================================================
+ * Native Engine Freeze / Pause & Pause-Compensated Monotonic Guest Clock
+ * ========================================================================= */
+typedef struct
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((aligned(64)))
+#endif
+{
+    uint32_t seq;          /* Seqlock: even = stable, odd = writer updating */
+    int      paused;       /* 0 = running, 1 = paused */
+    uint64_t accum_ticks;  /* Total accumulated raw QPC ticks spent paused */
+    uint64_t start_ticks;  /* Raw QPC tick captured when current pause began */
+    uint64_t qpc_freq;     /* 0 = uninit, 1 = ARM64 CLOCK_MONOTONIC fallback, >= 1000 = Hz */
+    uint64_t ns_mult;      /* ARM64 ((1e9 << 32) / freq) */
+    uint64_t ms_mult;      /* ARM64 ((1e3 << 40) / freq) */
+} dmc_pause_state_t;
+
+extern dmc_pause_state_t g_dmc_pause_state;
+
+void     dmc_engine_set_paused(int paused);
+void     dmc_engine_pause_safepoint_slow(void);
+uint64_t dmc_engine_paused_ns(void);
+uint64_t dmc_engine_paused_qpc_ticks(uint64_t raw_now, uint64_t freq);
+
+void     dmc_timer_init_once(void);
+uint64_t dmc_guest_qpc_freq(void);
+uint64_t dmc_guest_qpc_ticks(void);
+uint64_t dmc_guest_mono_ns(void);
+uint32_t dmc_guest_tick_ms(void);
+
+static inline int dmc_engine_is_paused(void) {
+    return __atomic_load_n(&g_dmc_pause_state.paused, __ATOMIC_ACQUIRE);
+}
+
+/* Fast-path: 1 atomic load when unpaused; slow-path: parks caller on g_pause_cv
+ * until resumed. NEVER invoke while holding ANY other host mutex! */
+static inline void dmc_engine_pause_safepoint(void) {
+    if (__builtin_expect(dmc_engine_is_paused() != 0, 0)) {
+        dmc_engine_pause_safepoint_slow();
+    }
+}
+
 /* Touch-HUD UI context from persistent map package opens:
  * low 8 bits = DMC_MAPCTX_*, upper bits = change serial (bumps on every map context switch). */
 #define DMC_MAPCTX_UNKNOWN  0u

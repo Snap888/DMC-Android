@@ -784,16 +784,29 @@ def run_ab_test() -> int:
             f.write(_extract_fn(nt_fast_txt, "L_11303400", True))
             f.write(_extract_fn(nt_fast_txt, "L_11308590", True))
 
+        # Closure of L_00402380 (NTAnim evaluator + L_00406160 keyframe quantizer + L_00406F30/L_004074E3 + L_004076F0)
+        anim_fns = [
+            "L_00402380", "L_004020D0", "L_004021F0", "L_00402281", "L_00402331",
+            "L_00405360", "L_00405710", "L_00405AF0", "L_00405BB0", "L_00405C20",
+            "L_00405C90", "L_00405DF0", "L_00405E60", "L_00405E63", "L_00405EF9",
+            "L_00406160", "L_00406F30", "L_00407190", "L_004072E0", "L_004074E3",
+            "L_004076D8", "L_004076F0",
+        ]
+
         # 3. Pristine UE3 EXE functions (-Os, exact CMakeLists.txt flags)
         exe_orig_src = os.path.join(tmp_dir, "ab_exe_orig.c")
         with open(exe_orig_src, "w", encoding="utf-8", newline="\n") as f:
             f.write('#include "cpu32.h"\n')
             f.write("void L_0208F58C(CPU *c);\nvoid L_004A43A0(CPU *c);\nvoid L_004A4BA0(CPU *c);\n")
             f.write("#define L_00766BA0 orig_L_00766BA0\n")
-            f.write("#define L_004076F0 orig_L_004076F0\n")
             f.write("#define L_00A30850 orig_L_00A30850\n")
+            for fn in anim_fns:
+                f.write(f"#define {fn} orig_{fn}\n")
+            for fn in anim_fns:
+                f.write(f"void {fn}(CPU *c);\n")
             f.write(_extract_fn(e22_orig_txt, "L_00766BA0", False))
-            f.write(_extract_fn(e00_orig_txt, "L_004076F0", False))
+            for fn in anim_fns:
+                f.write(_extract_fn(e00_orig_txt, fn, False))
             f.write(_extract_fn(e36_orig_txt, "L_00A30850", False))
 
         # 4. Fast UE3 EXE functions (-O3 -ffp-contract=fast -fno-math-errno)
@@ -802,10 +815,14 @@ def run_ab_test() -> int:
             f.write('#include "cpu32_hot_fast.h"\n')
             f.write("void L_004A43A0(CPU *c);\nvoid L_004A4BA0(CPU *c);\n")
             f.write("#define L_00766BA0 fast_L_00766BA0\n")
-            f.write("#define L_004076F0 fast_L_004076F0\n")
             f.write("#define L_00A30850 fast_L_00A30850\n")
+            for fn in anim_fns:
+                f.write(f"#define {fn} fast_{fn}\n")
+            for fn in anim_fns:
+                f.write(f"static void {fn}_fast(HotRegs * restrict _c_p, CPU * restrict _c_orig, uint8_t * const restrict _gm);\n")
             f.write(_extract_fn(e22_fast_txt, "L_00766BA0", True))
-            f.write(_extract_fn(e00_fast_txt, "L_004076F0", True))
+            for fn in anim_fns:
+                f.write(_extract_fn(e00_fast_txt, fn, True))
             f.write(_extract_fn(e36_fast_txt, "L_00A30850", True))
 
         common_w = ["-std=c11", f"-I{recomp_dir}", "-Wno-unused-label", "-Wno-unused-variable",

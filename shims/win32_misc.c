@@ -79,12 +79,7 @@ static void sh_CommandLineToArgvW(CPU *c) {
 
 /* ---- WINMM ---- */
 static void mm_timeGetTime(CPU *c) {
-#ifdef _WIN32
-    hle_ret_stdcall(c, 0, (uint32_t)GetTickCount());
-#else
-    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
-    hle_ret_stdcall(c, 0, (uint32_t)(ts.tv_sec * 1000ULL + ts.tv_nsec / 1000000ULL));
-#endif
+    hle_ret_stdcall(c, 0, dmc_guest_tick_ms());
 }
 
 /* ---- OLE32 & OLEAUT32 (CoCreateInstance -> 32-bit IXAudio2 COM Proxy!) ---- */
@@ -166,18 +161,35 @@ static void ole_SysFreeString(CPU *c) {
 static void xinput_GetState(CPU *c) {
     uint32_t user = hle_arg(c, 1), st_va = hle_arg(c, 2);
     if (user != 0u) { hle_ret_stdcall(c, 2, 1167u /* ERROR_DEVICE_NOT_CONNECTED */); return; }
+    int was_paused = 0;
+    if (__builtin_expect(dmc_engine_is_paused() != 0, 0)) {
+        was_paused = 1;
+        dmc_engine_pause_safepoint();
+    }
     if (st_va) {
         dmc_xinput_snapshot_t snap;
         memset(&snap, 0, sizeof(snap));
         if (dmc_hle_env()->host_ctx) dmc_host_get_xinput(dmc_hle_env()->host_ctx, &snap);
         wr32(st_va +  0u, snap.packet_number);
-        wr16(st_va +  4u, snap.buttons);
-        wr8 (st_va +  6u, snap.left_trigger);
-        wr8 (st_va +  7u, snap.right_trigger);
-        wr16(st_va +  8u, (uint16_t)snap.thumb_lx);
-        wr16(st_va + 10u, (uint16_t)snap.thumb_ly);
-        wr16(st_va + 12u, (uint16_t)snap.thumb_rx);
-        wr16(st_va + 14u, (uint16_t)snap.thumb_ry);
+        if (was_paused || dmc_engine_is_paused()) {
+            /* Zero controls across the pause boundary so releasing a finger on the
+             * Pause button or resuming from the sidebar never leaves stuck input. */
+            wr16(st_va +  4u, 0u);
+            wr8 (st_va +  6u, 0u);
+            wr8 (st_va +  7u, 0u);
+            wr16(st_va +  8u, 0u);
+            wr16(st_va + 10u, 0u);
+            wr16(st_va + 12u, 0u);
+            wr16(st_va + 14u, 0u);
+        } else {
+            wr16(st_va +  4u, snap.buttons);
+            wr8 (st_va +  6u, snap.left_trigger);
+            wr8 (st_va +  7u, snap.right_trigger);
+            wr16(st_va +  8u, (uint16_t)snap.thumb_lx);
+            wr16(st_va + 10u, (uint16_t)snap.thumb_ly);
+            wr16(st_va + 12u, (uint16_t)snap.thumb_rx);
+            wr16(st_va + 14u, (uint16_t)snap.thumb_ry);
+        }
     }
     hle_ret_stdcall(c, 2, 0u /* ERROR_SUCCESS */);
 }

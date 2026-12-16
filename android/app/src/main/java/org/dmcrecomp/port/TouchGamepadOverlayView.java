@@ -4,6 +4,7 @@ import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.CornerPathEffect;
+import android.graphics.DashPathEffect;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.RadialGradient;
@@ -16,21 +17,23 @@ import android.util.AttributeSet;
 import android.view.MotionEvent;
 import android.view.View;
 
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
  * Native Mobile Action-Combat Touch Overlay ("Dual-Thumb Stance Wings" — Desain C)
- * with Full 1-Tap Smart Chord Sequencer for DmC: Devil May Cry.
+ * with Full 1-Tap Smart Chord Sequencer, Custom Pause Sidebar trigger, and Live
+ * Interactive HUD Customizer for DmC: Devil May Cry.
  *
- * Zero console/Xbox button lettering (X/Y/A/B/LT/RT/LB/RB). Every control uses
- * custom luminous vector iconography designed specifically for DmC combat:
+ * Zero console/Xbox button lettering (X/Y/A/B/LT/RT/LB/RB) in Combat mode. Every control
+ * uses custom luminous vector iconography designed specifically for DmC combat:
  *
  * Left Thumb Zone:
  *   - Floating/minimal luminous virtual stick (Move / Menu Navigation)
  *   - Upper Curved Cyan Wing  : 1-Tap Angel Lift (LT + X) + Angel Boost warm-up
  *   - Right Curved Orange Wing: 1-Tap Demon Pull (RT + X) (supports hold for doors/anchors)
- *   - 3 Far-Left Weapon Cycle micro-rings: Gun (DPAD_UP), Angel (DPAD_LEFT), Demon (DPAD_RIGHT)
  *
  * Right Thumb Zone:
  *   - Hero Sword Ring         : Human Light Melee (Y — Rebellion, resets grace stance)
@@ -43,18 +46,20 @@ import java.util.Map;
  *                               Devil Trigger Flame Orb (L3 + R3)
  *
  * Top-Center Utility:
- *   - Pause (|| -> START) & Menu (= -> BACK), clear of top-left HP bar & top-right Style Rank.
+ *   - Pause Menu (crimson double-bar/sliders -> OnCustomPauseListener, never hideable)
+ *   - BACK / Menu (silver three bars -> XINPUT_BACK in Combat & Menu modes)
+ *   - Mode Chip (toggles Combat / Menu layout)
  *
- * Dynamic context layouts (0.7.23):
- *   - COMBAT   : the Desain C layout above.
+ * Dynamic context layouts (0.7.23+):
+ *   - COMBAT   : Desain C layout above.
  *   - MENU     : D-pad + A/B/X/Y glyph buttons (colors match the game's on-screen XInput
- *                prompts) + LB/RB/LT/RT + Start/Back. Used on the front-end
- *                (MainMenu_Startup / FrontEnd_* Bink loop) and after the player opens the
- *                pause menu (tracked by a small A/B depth counter until it closes).
- *   Cutscenes keep the COMBAT layout (0.7.24): the game skips them with START (Pause).
- *   The context is polled from native (NativeEngineBridge.nativeGetUiContext, 4 Hz).
- *   A mode chip at top-center lets the player override the layout manually; the
- *   override is dropped on the next automatic context change.
+ *                prompts) + LB/RB/LT/RT + bottom-center START glyph + Pause Menu / Back.
+ *   Cutscenes keep the COMBAT layout (0.7.24): START is available in Menu mode or Pause -> Game tab.
+ *
+ * Live HUD Customization (0.7.12):
+ *   - Every control (including Left Stick, curved Angel/Demon arc wings, circles, and Mode Chip)
+ *     supports persistent position, scale, opacity, and visibility via HudLayoutConfig, plus
+ *     global HUD scale/opacity and 2% snap-to-grid interactive Edit Mode over the frozen game frame.
  */
 public class TouchGamepadOverlayView extends View {
 
@@ -62,13 +67,26 @@ public class TouchGamepadOverlayView extends View {
     public static final int MODE_COMBAT   = 0;
     public static final int MODE_MENU     = 1;
     private static final int MODE_COUNT   = 2;
-    private static final int M_COMBAT   = 1 << MODE_COMBAT;
-    private static final int M_MENU     = 1 << MODE_MENU;
-    private static final int M_ALL      = M_COMBAT | M_MENU;
+    private static final int M_COMBAT     = 1 << MODE_COMBAT;
+    private static final int M_MENU       = 1 << MODE_MENU;
+    private static final int M_ALL        = M_COMBAT | M_MENU;
+
+    /* Public callback interfaces (contract with CustomPauseMenuController / LauncherActivity) */
+    public interface OnCustomPauseListener {
+        void onCustomPauseRequested();
+    }
+
+    public interface OnEditSelectionListener {
+        void onEditControlSelected(String key, String displayName, boolean canHide,
+                                   float normX, float normY, float scale, float opacity, boolean visible);
+        void onEditControlMoved(String key, float normX, float normY);
+    }
 
     private static final long CTX_POLL_MS        = 250L;
     private static final long MODE_SWITCH_DELAY  = 90L;  /* let START/B release reach the game first */
+    private static final long PULSE_XINPUT_MS    = 70L;  /* clean pulse after resume from sidebar */
     private static final int  MAX_MENU_DEPTH     = 4;
+    private static final float SNAP_GRID_STEP    = 0.02f;
 
     /* Stance constants for the Smart Chord Sequencer */
     private static final int STANCE_NONE  = 0;
@@ -94,11 +112,9 @@ public class TouchGamepadOverlayView extends View {
     private static final int ID_ANGEL_ATTACK = 8;  /* Outer arc cyan:     LT + Y */
     private static final int ID_DEMON_ATTACK = 9;  /* Outer arc orange:   RT + Y */
     private static final int ID_DEVIL_TRIG   = 10; /* Outer arc crimson:  L3 + R3 */
-    private static final int ID_PAUSE        = 11; /* Top-center:         START */
-    private static final int ID_MENU         = 12; /* Top-center:         BACK */
-    private static final int ID_CYCLE_GUN    = 13; /* Far-left top:       DPAD_UP */
-    private static final int ID_CYCLE_ANGEL  = 14; /* Far-left mid:       DPAD_LEFT */
-    private static final int ID_CYCLE_DEMON  = 15; /* Far-left bottom:    DPAD_RIGHT */
+    private static final int ID_PAUSE        = 11; /* Menu bottom-center: START */
+    private static final int ID_MENU         = 12; /* Top-center right:   BACK */
+    private static final int ID_CUSTOM_PAUSE = 16; /* Top-center crimson: Pause Sidebar */
 
     /* MENU layout */
     private static final int ID_NAV_UP       = 20;
@@ -118,22 +134,21 @@ public class TouchGamepadOverlayView extends View {
     private static final int ID_MODE_CHIP    = 50;
 
     /* Icon kinds */
-    private static final int ICON_SWORD       = 1;
-    private static final int ICON_DODGE       = 2;
-    private static final int ICON_GUNS        = 3;
-    private static final int ICON_HEAVY_SLASH = 4;
-    private static final int ICON_JUMP        = 5;
-    private static final int ICON_ANGEL_WING  = 6;
-    private static final int ICON_DEMON_FLAME = 7;
+    private static final int ICON_SWORD        = 1;
+    private static final int ICON_DODGE        = 2;
+    private static final int ICON_GUNS         = 3;
+    private static final int ICON_HEAVY_SLASH  = 4;
+    private static final int ICON_JUMP         = 5;
+    private static final int ICON_ANGEL_WING   = 6;
+    private static final int ICON_DEMON_FLAME  = 7;
     private static final int ICON_ANGEL_SCYTHE = 8;
-    private static final int ICON_DEMON_AXE   = 9;
-    private static final int ICON_DT_FLAME    = 10;
-    private static final int ICON_PAUSE       = 11;
-    private static final int ICON_MENU        = 12;
-    private static final int ICON_PISTOL_MINI = 13;
-    private static final int ICON_CHEVRON     = 14; /* rotated by TouchCtrl.iconRot */
-    private static final int ICON_GLYPH       = 15; /* TouchCtrl.label drawn as text */
-    private static final int ICON_NONE        = 17;
+    private static final int ICON_DEMON_AXE    = 9;
+    private static final int ICON_DT_FLAME     = 10;
+    private static final int ICON_MENU         = 12;
+    private static final int ICON_CHEVRON      = 14; /* rotated by TouchCtrl.iconRot */
+    private static final int ICON_GLYPH        = 15; /* TouchCtrl.label drawn as text */
+    private static final int ICON_CUSTOM_PAUSE = 16; /* crimson double-bar/sliders pause */
+    private static final int ICON_NONE         = 17;
 
     /* Palette matching Desain C ("Dual-Thumb Stance Wings") */
     private static final int COL_WHITE   = Color.rgb(240, 245, 255);
@@ -147,8 +162,18 @@ public class TouchGamepadOverlayView extends View {
     private static final int COL_GLYPH_X = Color.rgb(78, 150, 255);
     private static final int COL_GLYPH_Y = Color.rgb(246, 204, 64);
 
+    /* Static pre-allocated labels (zero String allocations in onDraw) */
+    private static final String STICK_DISPLAY_NAME  = "Left Stick";
+    private static final String LABEL_COMBAT        = "⚔  COMBAT";
+    private static final String LABEL_COMBAT_LOCKED = "⚔  COMBAT  •";
+    private static final String LABEL_MENU          = "☰  MENU";
+    private static final String LABEL_MENU_LOCKED   = "☰  MENU  •";
+    private static final String LABEL_OFF           = "OFF";
+
     private static final class TouchCtrl {
         final int id;
+        final String key;
+        final String displayName;
         final int icon;
         final int accentColor;
         final boolean isArcWing;
@@ -158,19 +183,25 @@ public class TouchGamepadOverlayView extends View {
         final boolean resetsGrace;   /* Human Sword & Gun cancel lingering Angel/Demon grace */
         final boolean inheritsGrace; /* Heavy & Dodge tint & inherit lingering stance */
         final boolean isHero;
-        int modes = M_COMBAT;   /* layouts this control appears in */
-        String label;           /* ICON_GLYPH text */
-        float iconRot;          /* ICON_CHEVRON rotation (degrees) */
+        int modes = M_COMBAT;        /* layouts this control appears in */
+        String label;                /* ICON_GLYPH text */
+        float iconRot;               /* ICON_CHEVRON rotation (degrees) */
 
-        /* Circle geometry (for non-wing controls) */
+        /* Default layout geometry (recomputed on view resize) */
+        float defCx, defCy, defR;
+        float defInnerR, defOuterR, defStartDeg, defSweepDeg;
+
+        /* Active layout geometry (after HudLayoutConfig overrides & global scale) */
         float cx, cy, r;
-
-        /* Concentric arc-wing geometry (for curved stance paddles around joystick) */
         float arcOriginX, arcOriginY, innerR, outerR, startDeg, sweepDeg;
         float iconX, iconY, iconSize;
         final Path wingPath = new Path();
         RadialGradient idleGrad;
         RadialGradient activeGrad;
+
+        /* Effective customization visual state */
+        float effOpacity = 1.0f;
+        boolean effVisible = true;
 
         /* Live input & Smart Chord state */
         boolean pressed;
@@ -178,10 +209,12 @@ public class TouchGamepadOverlayView extends View {
         long chordLeadUntilMs;    /* Timestamp when LT/RT pre-hold finishes and X/Y fires */
         long pulseHoldUntilMs;    /* Minimum pulse guarantee for ultra-fast taps */
 
-        TouchCtrl(int id, int icon, int accentColor, boolean isArcWing,
-                  int chordStance, int xinputMask, long comboGraceMs,
+        TouchCtrl(int id, String key, String displayName, int icon, int accentColor,
+                  boolean isArcWing, int chordStance, int xinputMask, long comboGraceMs,
                   boolean resetsGrace, boolean inheritsGrace, boolean isHero) {
             this.id = id;
+            this.key = key;
+            this.displayName = displayName;
             this.icon = icon;
             this.accentColor = accentColor;
             this.isArcWing = isArcWing;
@@ -193,10 +226,11 @@ public class TouchGamepadOverlayView extends View {
             this.isHero = isHero;
         }
 
-        /** Simple single-button control for the MENU layout. */
-        static TouchCtrl simple(int id, int icon, int color, int xinputMask, int modes) {
-            TouchCtrl c = new TouchCtrl(id, icon, color, false, STANCE_NONE, xinputMask,
-                    0L, false, false, false);
+        /** Simple single-button control for the MENU / utility layouts. */
+        static TouchCtrl simple(int id, String key, String displayName, int icon,
+                                int color, int xinputMask, int modes) {
+            TouchCtrl c = new TouchCtrl(id, key, displayName, icon, color, false,
+                    STANCE_NONE, xinputMask, 0L, false, false, false);
             c.modes = modes;
             return c;
         }
@@ -219,85 +253,121 @@ public class TouchGamepadOverlayView extends View {
 
     private final TouchCtrl[] controls = new TouchCtrl[] {
         /* Left curved wing paddles (1-Tap Grapple: Angel Lift & Demon Pull) */
-        new TouchCtrl(ID_ANGEL_LIFT,   ICON_ANGEL_WING,   COL_ANGEL,   true,
+        new TouchCtrl(ID_ANGEL_LIFT, "angel_lift", "Angel Lift", ICON_ANGEL_WING, COL_ANGEL, true,
                 STANCE_ANGEL, GamepadInputMapper.XINPUT_X, GRACE_ANGEL_LIFT_MS, false, false, false),
-        new TouchCtrl(ID_DEMON_PULL,   ICON_DEMON_FLAME,  COL_DEMON,   true,
+        new TouchCtrl(ID_DEMON_PULL, "demon_pull", "Demon Pull", ICON_DEMON_FLAME, COL_DEMON, true,
                 STANCE_DEMON, GamepadInputMapper.XINPUT_X, GRACE_DEMON_PULL_MS, false, false, false),
 
         /* Right hero + inner radial combat arc */
-        new TouchCtrl(ID_HUMAN_SWORD,  ICON_SWORD,        COL_WHITE,   false,
-                STANCE_NONE,  GamepadInputMapper.XINPUT_Y, 0L, true,  false, true),
-        new TouchCtrl(ID_DODGE,        ICON_DODGE,        COL_WHITE,   false,
-                STANCE_NONE,  GamepadInputMapper.XINPUT_RIGHT_SHOULDER, 0L, false, true,  false),
-        new TouchCtrl(ID_GUN,          ICON_GUNS,         COL_WHITE,   false,
-                STANCE_NONE,  GamepadInputMapper.XINPUT_X, 0L, true,  false, false),
-        new TouchCtrl(ID_HEAVY,        ICON_HEAVY_SLASH,  COL_WHITE,   false,
-                STANCE_NONE,  GamepadInputMapper.XINPUT_B, 0L, false, true,  false),
-        new TouchCtrl(ID_JUMP,         ICON_JUMP,         COL_WHITE,   false,
-                STANCE_NONE,  GamepadInputMapper.XINPUT_A, 0L, false, false, false),
+        new TouchCtrl(ID_HUMAN_SWORD, "human_sword", "Melee (Sword)", ICON_SWORD, COL_WHITE, false,
+                STANCE_NONE, GamepadInputMapper.XINPUT_Y, 0L, true, false, true),
+        new TouchCtrl(ID_DODGE, "dodge", "Dodge / Evade", ICON_DODGE, COL_WHITE, false,
+                STANCE_NONE, GamepadInputMapper.XINPUT_RIGHT_SHOULDER, 0L, false, true, false),
+        new TouchCtrl(ID_GUN, "gun", "Firearms", ICON_GUNS, COL_WHITE, false,
+                STANCE_NONE, GamepadInputMapper.XINPUT_X, 0L, true, false, false),
+        new TouchCtrl(ID_HEAVY, "heavy", "Heavy / Special", ICON_HEAVY_SLASH, COL_WHITE, false,
+                STANCE_NONE, GamepadInputMapper.XINPUT_B, 0L, false, true, false),
+        new TouchCtrl(ID_JUMP, "jump", "Jump", ICON_JUMP, COL_WHITE, false,
+                STANCE_NONE, GamepadInputMapper.XINPUT_A, 0L, false, false, false),
 
         /* Right outer arc (1-Tap Angel Attack, 1-Tap Demon Attack, Devil Trigger) */
-        new TouchCtrl(ID_ANGEL_ATTACK, ICON_ANGEL_SCYTHE, COL_ANGEL,   false,
+        new TouchCtrl(ID_ANGEL_ATTACK, "angel_attack", "Angel Attack", ICON_ANGEL_SCYTHE, COL_ANGEL, false,
                 STANCE_ANGEL, GamepadInputMapper.XINPUT_Y, GRACE_ATTACK_MS, false, false, false),
-        new TouchCtrl(ID_DEMON_ATTACK, ICON_DEMON_AXE,    COL_DEMON,   false,
+        new TouchCtrl(ID_DEMON_ATTACK, "demon_attack", "Demon Attack", ICON_DEMON_AXE, COL_DEMON, false,
                 STANCE_DEMON, GamepadInputMapper.XINPUT_Y, GRACE_ATTACK_MS, false, false, false),
-        new TouchCtrl(ID_DEVIL_TRIG,   ICON_DT_FLAME,     COL_CRIMSON, false,
-                STANCE_NONE,  GamepadInputMapper.XINPUT_LEFT_THUMB | GamepadInputMapper.XINPUT_RIGHT_THUMB,
+        new TouchCtrl(ID_DEVIL_TRIG, "devil_trigger", "Devil Trigger", ICON_DT_FLAME, COL_CRIMSON, false,
+                STANCE_NONE, GamepadInputMapper.XINPUT_LEFT_THUMB | GamepadInputMapper.XINPUT_RIGHT_THUMB,
                 0L, false, false, false),
 
-        /* Top-center minimal utility buttons */
-        new TouchCtrl(ID_PAUSE,        ICON_PAUSE,        COL_SILVER,  false,
-                STANCE_NONE,  GamepadInputMapper.XINPUT_START, 0L, false, false, false)
+        /* Top-center utility buttons: Pause Menu (crimson) + BACK/Menu bars (silver) */
+        new TouchCtrl(ID_CUSTOM_PAUSE, HudLayoutConfig.KEY_CUSTOM_PAUSE, "Pause Menu",
+                ICON_CUSTOM_PAUSE, COL_CRIMSON, false, STANCE_NONE, 0, 0L, false, false, false)
                 .inModes(M_COMBAT | M_MENU),
-        new TouchCtrl(ID_MENU,         ICON_MENU,         COL_SILVER,  false,
-                STANCE_NONE,  GamepadInputMapper.XINPUT_BACK,  0L, false, false, false)
+        new TouchCtrl(ID_MENU, HudLayoutConfig.KEY_BACK, "Menu / Back",
+                ICON_MENU, COL_SILVER, false, STANCE_NONE, GamepadInputMapper.XINPUT_BACK,
+                0L, false, false, false)
                 .inModes(M_COMBAT | M_MENU),
 
-        /* Far-left weapon cycle stack (below top-left HP bar) */
-        new TouchCtrl(ID_CYCLE_GUN,    ICON_PISTOL_MINI,  COL_SILVER,  false,
-                STANCE_NONE,  GamepadInputMapper.XINPUT_DPAD_UP,    0L, false, false, false),
-        new TouchCtrl(ID_CYCLE_ANGEL,  ICON_ANGEL_SCYTHE, COL_ANGEL,   false,
-                STANCE_NONE,  GamepadInputMapper.XINPUT_DPAD_LEFT,  0L, false, false, false),
-        new TouchCtrl(ID_CYCLE_DEMON,  ICON_DEMON_AXE,    COL_DEMON,   false,
-                STANCE_NONE,  GamepadInputMapper.XINPUT_DPAD_RIGHT, 0L, false, false, false),
+        /* MENU-only START button (bottom-center glyph, e.g. Title Screen "PRESS START") */
+        TouchCtrl.simple(ID_PAUSE, HudLayoutConfig.KEY_START, "Start", ICON_GLYPH, COL_SILVER,
+                GamepadInputMapper.XINPUT_START, M_MENU).glyph("START"),
 
         /* ---- MENU layout: D-pad ---- */
-        TouchCtrl.simple(ID_NAV_UP,    ICON_CHEVRON, COL_WHITE, GamepadInputMapper.XINPUT_DPAD_UP,    M_MENU).rot(0f),
-        TouchCtrl.simple(ID_NAV_RIGHT, ICON_CHEVRON, COL_WHITE, GamepadInputMapper.XINPUT_DPAD_RIGHT, M_MENU).rot(90f),
-        TouchCtrl.simple(ID_NAV_DOWN,  ICON_CHEVRON, COL_WHITE, GamepadInputMapper.XINPUT_DPAD_DOWN,  M_MENU).rot(180f),
-        TouchCtrl.simple(ID_NAV_LEFT,  ICON_CHEVRON, COL_WHITE, GamepadInputMapper.XINPUT_DPAD_LEFT,  M_MENU).rot(270f),
+        TouchCtrl.simple(ID_NAV_UP, "nav_up", "D-Pad Up", ICON_CHEVRON, COL_WHITE,
+                GamepadInputMapper.XINPUT_DPAD_UP, M_MENU).rot(0f),
+        TouchCtrl.simple(ID_NAV_RIGHT, "nav_right", "D-Pad Right", ICON_CHEVRON, COL_WHITE,
+                GamepadInputMapper.XINPUT_DPAD_RIGHT, M_MENU).rot(90f),
+        TouchCtrl.simple(ID_NAV_DOWN, "nav_down", "D-Pad Down", ICON_CHEVRON, COL_WHITE,
+                GamepadInputMapper.XINPUT_DPAD_DOWN, M_MENU).rot(180f),
+        TouchCtrl.simple(ID_NAV_LEFT, "nav_left", "D-Pad Left", ICON_CHEVRON, COL_WHITE,
+                GamepadInputMapper.XINPUT_DPAD_LEFT, M_MENU).rot(270f),
 
         /* ---- MENU layout: face buttons matching on-screen prompts ---- */
-        TouchCtrl.simple(ID_MENU_A, ICON_GLYPH, COL_GLYPH_A, GamepadInputMapper.XINPUT_A, M_MENU).glyph("A"),
-        TouchCtrl.simple(ID_MENU_B, ICON_GLYPH, COL_GLYPH_B, GamepadInputMapper.XINPUT_B, M_MENU).glyph("B"),
-        TouchCtrl.simple(ID_MENU_X, ICON_GLYPH, COL_GLYPH_X, GamepadInputMapper.XINPUT_X, M_MENU).glyph("X"),
-        TouchCtrl.simple(ID_MENU_Y, ICON_GLYPH, COL_GLYPH_Y, GamepadInputMapper.XINPUT_Y, M_MENU).glyph("Y"),
+        TouchCtrl.simple(ID_MENU_A, "menu_a", "Menu A (Confirm)", ICON_GLYPH, COL_GLYPH_A,
+                GamepadInputMapper.XINPUT_A, M_MENU).glyph("A"),
+        TouchCtrl.simple(ID_MENU_B, "menu_b", "Menu B (Back)", ICON_GLYPH, COL_GLYPH_B,
+                GamepadInputMapper.XINPUT_B, M_MENU).glyph("B"),
+        TouchCtrl.simple(ID_MENU_X, "menu_x", "Menu X", ICON_GLYPH, COL_GLYPH_X,
+                GamepadInputMapper.XINPUT_X, M_MENU).glyph("X"),
+        TouchCtrl.simple(ID_MENU_Y, "menu_y", "Menu Y", ICON_GLYPH, COL_GLYPH_Y,
+                GamepadInputMapper.XINPUT_Y, M_MENU).glyph("Y"),
 
         /* ---- MENU layout: tab/page shoulders ---- */
-        TouchCtrl.simple(ID_MENU_LB, ICON_GLYPH, COL_SILVER, GamepadInputMapper.XINPUT_LEFT_SHOULDER,  M_MENU).glyph("LB"),
-        TouchCtrl.simple(ID_MENU_RB, ICON_GLYPH, COL_SILVER, GamepadInputMapper.XINPUT_RIGHT_SHOULDER, M_MENU).glyph("RB"),
-        TouchCtrl.simple(ID_MENU_LT, ICON_GLYPH, COL_SILVER, 0, M_MENU).glyph("LT"),
-        TouchCtrl.simple(ID_MENU_RT, ICON_GLYPH, COL_SILVER, 0, M_MENU).glyph("RT"),
+        TouchCtrl.simple(ID_MENU_LB, "menu_lb", "Menu LB", ICON_GLYPH, COL_SILVER,
+                GamepadInputMapper.XINPUT_LEFT_SHOULDER, M_MENU).glyph("LB"),
+        TouchCtrl.simple(ID_MENU_RB, "menu_rb", "Menu RB", ICON_GLYPH, COL_SILVER,
+                GamepadInputMapper.XINPUT_RIGHT_SHOULDER, M_MENU).glyph("RB"),
+        TouchCtrl.simple(ID_MENU_LT, "menu_lt", "Menu LT", ICON_GLYPH, COL_SILVER,
+                0, M_MENU).glyph("LT"),
+        TouchCtrl.simple(ID_MENU_RT, "menu_rt", "Menu RT", ICON_GLYPH, COL_SILVER,
+                0, M_MENU).glyph("RT"),
 
         /* ---- Mode chip (all layouts) ---- */
-        TouchCtrl.simple(ID_MODE_CHIP, ICON_NONE, COL_SILVER, 0, M_ALL)
+        TouchCtrl.simple(ID_MODE_CHIP, HudLayoutConfig.KEY_MODE_CHIP, "HUD Mode Chip",
+                ICON_NONE, COL_SILVER, 0, M_ALL)
     };
 
-    /* Pre-allocated paints & scratch geometry (zero allocations in onDraw) */
-    private final Paint fillPaint   = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint glowPaint   = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint strokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint iconFill    = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint iconStroke  = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint wingFill    = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint wingStroke  = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint wingGlow    = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Path  tmpPath     = new Path();
-    private final RectF tmpRect     = new RectF();
+    /* Pre-allocated paints & scratch geometry (ZERO allocations in onDraw) */
+    private final Paint fillPaint            = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint glowPaint            = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint strokePaint          = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint iconFill             = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint iconStroke           = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint wingFill             = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint wingStroke           = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint wingGlow             = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint textPaint            = new Paint(Paint.ANTI_ALIAS_FLAG);
 
+    /* Pre-allocated Edit Mode paints & scratch rects (ZERO allocations in onDraw) */
+    private final Paint editGridMinorPaint   = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint editGridMajorPaint   = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint editGridCenterPaint  = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint editGhostStrokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint editSelectHaloPaint  = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint editSelectStrokePaint= new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint editBadgeBgPaint     = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint editBadgeStrokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint editBadgeTextPaint   = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+    private final Path  tmpPath        = new Path();
+    private final RectF tmpRect        = new RectF();
+    private final RectF chipRect       = new RectF();
+    private final RectF editBoundsRect = new RectF();
+    private final RectF wingBoundsRect = new RectF();
+    private final float[] editCenterTmp = new float[2];
+    private CornerPathEffect wingCornerEffect;
+
+    private int viewW = 0;
+    private int viewH = 0;
+    private float layoutUnit = 0f;
     private float dp = 2.5f;
+    private float defStickX, defStickY, defStickR;
+    private float defChipW, defChipH;
+    private float chipTextSize = 24f;
     private float stickBaseX, stickBaseY, stickRadius;
     private float stickKnobX, stickKnobY;
+    private float stickEffOpacity = 1.0f;
+    private boolean stickEffVisible = true;
     private RadialGradient stickBaseGrad;
     private RadialGradient stickKnobGrad;
     private int stickPointerId = -1;
@@ -308,7 +378,7 @@ public class TouchGamepadOverlayView extends View {
     private long lastCamT;
     private float camVelX, camVelY;       /* smoothed finger velocity, dp per ms */
     private int camRX, camRY;
-    private float camSensitivity = 1.0f;  /* Bound to Launcher slider (0.3x .. 3.0x) */
+    private float camSensitivity = 1.0f;  /* Bound to Launcher/Pause slider (0.3x .. 3.0x) */
 
     /* Right-stick output just above XInput's right-thumb deadzone (8689), so even a slow
      * swipe turns the camera; full deflection at CAM_FULL_VEL_DPMS x sensitivity. */
@@ -317,10 +387,30 @@ public class TouchGamepadOverlayView extends View {
     private static final float CAM_MIN_VEL_DPMS    = 0.012f;
 
     /* Smart Chord Sequencer state */
-    private boolean comboFlowGraceEnabled = true; /* Bound to Launcher checkbox */
+    private boolean comboFlowGraceEnabled = true; /* Bound to Launcher/Pause checkbox */
     private int activeGraceStance = STANCE_NONE;
     private long graceUntilMs = 0L;
     private int lastSentStance = STANCE_NONE;
+
+    /* One-shot XInput pulse (used by Pause Sidebar's Game Pause / Back buttons) */
+    private int pulsedXInputMask = 0;
+    private long pulsedXInputUntilMs = 0L;
+
+    /* HUD Customization & Edit Mode state */
+    private HudLayoutConfig hudConfig = new HudLayoutConfig();
+    private OnCustomPauseListener customPauseListener;
+    private OnEditSelectionListener editSelectionListener;
+    private boolean externalPaused = false;
+    private boolean editMode = false;
+    private int editLayoutMode = MODE_COMBAT;
+    private String selectedEditKey = null;
+    private int editDragPointerId = -1;
+    private String editDragKey = null;
+    private float editDragOffsetX = 0f;
+    private float editDragOffsetY = 0f;
+    private float editDownX = 0f;
+    private float editDownY = 0f;
+    private boolean editDragMoved = false;
 
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
     private final Runnable camResetRunnable = () -> {
@@ -331,17 +421,30 @@ public class TouchGamepadOverlayView extends View {
         }
     };
     private final Runnable chordTickRunnable = this::onChordTick;
+    private final Runnable pulseReleaseRunnable = () -> {
+        int wasMask = pulsedXInputMask;
+        pulsedXInputMask = 0;
+        pulsedXInputUntilMs = 0L;
+        if (!externalPaused && !editMode) {
+            pushXInput();
+            if (wasMask == GamepadInputMapper.XINPUT_START) {
+                TouchCtrl startCtrl = findById(ID_PAUSE);
+                if (startCtrl != null) {
+                    onMenuTrackingRelease(startCtrl);
+                }
+            }
+        }
+    };
 
     private final Map<Integer, TouchCtrl> pointerToCtrl = new HashMap<>();
 
     /* ---- Dynamic context layout state ---- */
     private int mode = MODE_COMBAT;
+    private int persistentModeOverride = HudLayoutConfig.MODE_OVERRIDE_AUTO;
     private int manualMode = -1;          /* >= 0 while the player overrides via the chip */
     private int userMenuDepth = 0;        /* > 0 while a player-opened pause/skip menu is up */
     private int lastUiContext = 0;
     private boolean ctxPolling = false;
-    private final RectF chipRect = new RectF();
-    private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Runnable ctxPollRunnable = new Runnable() {
         @Override
         public void run() {
@@ -385,9 +488,195 @@ public class TouchGamepadOverlayView extends View {
         wingGlow.setStyle(Paint.Style.STROKE);
         wingGlow.setStrokeJoin(Paint.Join.ROUND);
 
+        android.graphics.Typeface condensedBold = android.graphics.Typeface.create(
+                "sans-serif-condensed", android.graphics.Typeface.BOLD);
         textPaint.setTextAlign(Paint.Align.CENTER);
-        textPaint.setTypeface(android.graphics.Typeface.create("sans-serif-condensed",
-                android.graphics.Typeface.BOLD));
+        textPaint.setTypeface(condensedBold);
+
+        /* Pre-allocate Edit Mode paints (zero runtime allocations in onDraw) */
+        editGridMinorPaint.setStyle(Paint.Style.STROKE);
+        editGridMinorPaint.setStrokeWidth(Math.max(1.0f, 0.5f * dp));
+        editGridMinorPaint.setColor(Color.argb(24, 185, 204, 226));
+
+        editGridMajorPaint.setStyle(Paint.Style.STROKE);
+        editGridMajorPaint.setStrokeWidth(Math.max(1.2f, 0.75f * dp));
+        editGridMajorPaint.setColor(Color.argb(54, 215, 228, 245));
+
+        editGridCenterPaint.setStyle(Paint.Style.STROKE);
+        editGridCenterPaint.setStrokeWidth(Math.max(1.5f, 1.0f * dp));
+        editGridCenterPaint.setColor(Color.argb(92, 214, 40, 57));
+
+        editGhostStrokePaint.setStyle(Paint.Style.STROKE);
+        editGhostStrokePaint.setStrokeWidth(Math.max(1.5f, 1.0f * dp));
+        editGhostStrokePaint.setColor(Color.argb(150, 203, 213, 225));
+        editGhostStrokePaint.setPathEffect(new DashPathEffect(new float[] { 6f * dp, 4.5f * dp }, 0f));
+
+        editSelectHaloPaint.setStyle(Paint.Style.STROKE);
+        editSelectHaloPaint.setStrokeWidth(Math.max(4.0f, 3.6f * dp));
+        editSelectHaloPaint.setColor(Color.argb(105, 255, 68, 88));
+
+        editSelectStrokePaint.setStyle(Paint.Style.STROKE);
+        editSelectStrokePaint.setStrokeWidth(Math.max(1.8f, 1.35f * dp));
+        editSelectStrokePaint.setStrokeCap(Paint.Cap.ROUND);
+        editSelectStrokePaint.setStrokeJoin(Paint.Join.ROUND);
+        editSelectStrokePaint.setColor(Color.argb(245, 255, 244, 246));
+
+        editBadgeBgPaint.setStyle(Paint.Style.FILL);
+        editBadgeBgPaint.setColor(Color.argb(220, 12, 13, 20));
+
+        editBadgeStrokePaint.setStyle(Paint.Style.STROKE);
+        editBadgeStrokePaint.setStrokeWidth(Math.max(1.2f, 0.9f * dp));
+        editBadgeStrokePaint.setColor(Color.argb(225, 255, 68, 88));
+
+        editBadgeTextPaint.setTextAlign(Paint.Align.CENTER);
+        editBadgeTextPaint.setTypeface(condensedBold);
+        editBadgeTextPaint.setColor(Color.rgb(245, 248, 255));
+        editBadgeTextPaint.setTextSize(11f * dp);
+    }
+
+    /* =========================================================================
+     * Public HUD Customizer, Pause & Edit Mode API
+     * ========================================================================= */
+
+    public void setOnCustomPauseListener(OnCustomPauseListener listener) {
+        this.customPauseListener = listener;
+    }
+
+    public void setOnEditSelectionListener(OnEditSelectionListener listener) {
+        this.editSelectionListener = listener;
+    }
+
+    public void setHudLayoutConfig(HudLayoutConfig config) {
+        this.hudConfig = (config != null) ? config : new HudLayoutConfig();
+        int newOverride = normalizeModeOverride(this.hudConfig.hudModeOverride);
+        if (newOverride != this.persistentModeOverride) {
+            this.persistentModeOverride = newOverride;
+            this.manualMode = -1;
+        }
+        applyLayout();
+        refreshMode();
+        invalidate();
+    }
+
+    public HudLayoutConfig getHudLayoutConfig() {
+        return hudConfig;
+    }
+
+    public void refreshHudLayout() {
+        if (hudConfig == null) {
+            hudConfig = new HudLayoutConfig();
+        }
+        applyLayout();
+        invalidate();
+    }
+
+    public void setEditMode(boolean enabled, int editLayoutMode) {
+        int clampedLayout = (editLayoutMode == MODE_MENU) ? MODE_MENU : MODE_COMBAT;
+        this.editMode = enabled;
+        this.editLayoutMode = clampedLayout;
+        this.editDragPointerId = -1;
+        this.editDragKey = null;
+        this.editDragMoved = false;
+
+        resetAllInputs();
+        if (enabled) {
+            stopContextPolling();
+            animate().cancel();
+            setAlpha(1.0f);
+            if (selectedEditKey != null && !isKeyInMode(selectedEditKey, clampedLayout)) {
+                selectedEditKey = null;
+            }
+        } else {
+            selectedEditKey = null;
+            if (!externalPaused && getVisibility() == VISIBLE && isAttachedToWindow()) {
+                startContextPolling();
+            }
+        }
+        applyLayout();
+        invalidate();
+    }
+
+    public boolean isEditMode() {
+        return editMode;
+    }
+
+    public int getEditLayoutMode() {
+        return editLayoutMode;
+    }
+
+    public void selectEditControl(String key) {
+        if (key == null || key.isEmpty()) {
+            selectedEditKey = null;
+            invalidate();
+            return;
+        }
+        if (!HudLayoutConfig.KEY_STICK.equals(key) && findByKey(key) == null) {
+            return;
+        }
+        selectedEditKey = key;
+        notifyEditSelected(key);
+        invalidate();
+    }
+
+    public String getSelectedEditControlKey() {
+        return selectedEditKey;
+    }
+
+    public List<String> getControlKeysForMode(int layoutMode) {
+        int modeBit = (layoutMode == MODE_MENU) ? M_MENU : M_COMBAT;
+        List<String> keys = new ArrayList<>();
+        if (modeBit == M_COMBAT) {
+            keys.add(HudLayoutConfig.KEY_STICK);
+        }
+        for (TouchCtrl c : controls) {
+            if ((c.modes & modeBit) != 0) {
+                keys.add(c.key);
+            }
+        }
+        return keys;
+    }
+
+    public void setExternalPaused(boolean paused) {
+        this.externalPaused = paused;
+        if (paused) {
+            stopContextPolling();
+            resetAllInputs();
+            pushZeroXInput();
+            invalidate();
+        } else {
+            if (!editMode && getVisibility() == VISIBLE && isAttachedToWindow()) {
+                startContextPolling();
+            }
+            invalidate();
+        }
+    }
+
+    public void setManualModeOverride(int overrideMode) {
+        int norm = normalizeModeOverride(overrideMode);
+        this.persistentModeOverride = norm;
+        this.manualMode = -1;
+        this.userMenuDepth = 0;
+        if (hudConfig != null) {
+            hudConfig.hudModeOverride = norm;
+        }
+        refreshMode();
+        invalidate();
+    }
+
+    public void pulseXInputMask(int xinputMask) {
+        if (xinputMask == 0 || editMode) return;
+        pulsedXInputMask = xinputMask;
+        pulsedXInputUntilMs = SystemClock.uptimeMillis() + PULSE_XINPUT_MS;
+        uiHandler.removeCallbacks(pulseReleaseRunnable);
+        uiHandler.postDelayed(pulseReleaseRunnable, PULSE_XINPUT_MS);
+        pushXInput();
+    }
+
+    private static int normalizeModeOverride(int overrideMode) {
+        if (overrideMode == MODE_COMBAT || overrideMode == MODE_MENU) {
+            return overrideMode;
+        }
+        return HudLayoutConfig.MODE_OVERRIDE_AUTO;
     }
 
     /* =========================================================================
@@ -400,7 +689,7 @@ public class TouchGamepadOverlayView extends View {
     }
 
     private void startContextPolling() {
-        if (ctxPolling) return;
+        if (ctxPolling || externalPaused || editMode) return;
         ctxPolling = true;
         uiHandler.removeCallbacks(ctxPollRunnable);
         uiHandler.post(ctxPollRunnable);
@@ -413,6 +702,7 @@ public class TouchGamepadOverlayView extends View {
     }
 
     private void pollUiContext() {
+        if (externalPaused || editMode) return;
         int ctx;
         try {
             ctx = NativeEngineBridge.nativeGetUiContext();
@@ -421,7 +711,7 @@ public class TouchGamepadOverlayView extends View {
         }
         if (ctx != lastUiContext) {
             /* Movie started/stopped or the persistent map changed underneath us:
-             * any player-opened menu is gone and a manual override is stale. */
+             * any player-opened menu is gone and a temporary chip override is stale. */
             lastUiContext = ctx;
             userMenuDepth = 0;
             manualMode = -1;
@@ -432,7 +722,7 @@ public class TouchGamepadOverlayView extends View {
     private int computeAutoMode() {
         if (userMenuDepth > 0) return MODE_MENU;
         int ctx = lastUiContext;
-        /* Full-screen cutscene movies keep COMBAT: START (Pause) skips them. */
+        /* Full-screen cutscene movies keep COMBAT: START skips them. */
         if ((ctx & NativeEngineBridge.UICTX_MENU_MOVIE) != 0) return MODE_MENU;
         if ((ctx & NativeEngineBridge.UICTX_MAP_MASK) == NativeEngineBridge.UICTX_MAP_FRONTEND) return MODE_MENU;
         return MODE_COMBAT;
@@ -448,14 +738,27 @@ public class TouchGamepadOverlayView extends View {
     }
 
     private void refreshMode() {
-        int want = (manualMode >= 0) ? manualMode : computeAutoMode();
+        int want;
+        if (persistentModeOverride >= 0) {
+            want = persistentModeOverride;
+        } else if (manualMode >= 0) {
+            want = manualMode;
+        } else {
+            want = computeAutoMode();
+        }
         if (want == mode) return;
+        if (editMode) {
+            mode = want;
+            return;
+        }
         resetAllInputs();
         mode = want;
-        pushXInput();
-        animate().cancel();
-        setAlpha(0.2f);
-        animate().alpha(1f).setDuration(180L).start();
+        if (!externalPaused) {
+            pushXInput();
+            animate().cancel();
+            setAlpha(0.2f);
+            animate().alpha(1f).setDuration(180L).start();
+        }
         invalidate();
     }
 
@@ -466,12 +769,12 @@ public class TouchGamepadOverlayView extends View {
 
     /** Tracks the player's own pause/skip menu so the HUD returns to combat when it closes. */
     private void onMenuTrackingRelease(TouchCtrl c) {
-        if (manualMode >= 0) return;
+        if (persistentModeOverride >= 0 || manualMode >= 0) return;
         int base = computeBaseMode();
         if (base == MODE_MENU) return; /* front-end menus: nothing to track */
 
         if (mode != MODE_MENU) {
-            /* Pause (START) opens the in-game menu. During a cutscene movie it may skip
+            /* START opens the in-game menu. During a cutscene movie it may skip
              * instead; the movie closing changes the UI context and resets this. */
             if (c.id == ID_PAUSE) {
                 userMenuDepth = 1;
@@ -502,35 +805,54 @@ public class TouchGamepadOverlayView extends View {
     private void cycleManualMode() {
         int next = (mode + 1) % MODE_COUNT;
         userMenuDepth = 0;
+        persistentModeOverride = HudLayoutConfig.MODE_OVERRIDE_AUTO;
+        if (hudConfig != null) {
+            hudConfig.hudModeOverride = HudLayoutConfig.MODE_OVERRIDE_AUTO;
+        }
         int auto = computeAutoMode();
         manualMode = (next == auto) ? -1 : next;
         refreshMode();
+    }
+
+    private int activeLayoutMode() {
+        return editMode ? editLayoutMode : mode;
     }
 
     private boolean inMode(TouchCtrl c) {
         return (c.modes & (1 << mode)) != 0;
     }
 
-    private String modeLabel() {
-        String base;
-        switch (mode) {
-            case MODE_MENU:     base = "☰  MENU"; break;
-            default:            base = "⚔  COMBAT"; break;
+    private boolean inActiveMode(TouchCtrl c) {
+        return (c.modes & (1 << activeLayoutMode())) != 0;
+    }
+
+    private boolean isKeyInMode(String key, int layoutMode) {
+        int modeBit = (layoutMode == MODE_MENU) ? M_MENU : M_COMBAT;
+        if (HudLayoutConfig.KEY_STICK.equals(key)) {
+            return modeBit == M_COMBAT;
         }
-        return (manualMode >= 0) ? (base + "  •") : base;
+        TouchCtrl c = findByKey(key);
+        return c != null && (c.modes & modeBit) != 0;
+    }
+
+    private String modeLabel() {
+        int m = activeLayoutMode();
+        boolean locked = !editMode && (persistentModeOverride >= 0 || manualMode >= 0);
+        if (m == MODE_MENU) {
+            return locked ? LABEL_MENU_LOCKED : LABEL_MENU;
+        }
+        return locked ? LABEL_COMBAT_LOCKED : LABEL_COMBAT;
     }
 
     @Override
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
-        if (getVisibility() == VISIBLE) startContextPolling();
+        if (getVisibility() == VISIBLE && !externalPaused && !editMode) {
+            startContextPolling();
+        }
     }
 
-    /**
-     * Controls whether 1-tap Angel/Demon attacks keep a brief (~400 ms) combo flow window
-     * after finger lift so chained hits, Angel Boost (Dodge), and Stance Heavy (B) flow naturally.
-     */
-    /** Camera swipe sensitivity multiplier from the launcher (clamped to 0.3x .. 3.0x). */
+    /** Camera swipe sensitivity multiplier from the launcher / pause sidebar (clamped to 0.3x .. 3.0x). */
     public void setCameraSensitivity(float sensitivity) {
         if (Float.isNaN(sensitivity)) sensitivity = 1.0f;
         camSensitivity = Math.max(0.3f, Math.min(3.0f, sensitivity));
@@ -544,12 +866,18 @@ public class TouchGamepadOverlayView extends View {
         return clampStick(velDpMs < 0 ? -mag : mag);
     }
 
+    /**
+     * Controls whether 1-tap Angel/Demon attacks keep a brief (~400 ms) combo flow window
+     * after finger lift so chained hits, Angel Boost (Dodge), and Stance Heavy (B) flow naturally.
+     */
     public void setAngelDemonToggleMode(boolean comboFlowEnabled) {
         this.comboFlowGraceEnabled = comboFlowEnabled;
         if (!comboFlowEnabled) {
             activeGraceStance = STANCE_NONE;
             graceUntilMs = 0L;
-            pushXInput();
+            if (!externalPaused && !editMode) {
+                pushXInput();
+            }
             invalidate();
         }
     }
@@ -563,11 +891,14 @@ public class TouchGamepadOverlayView extends View {
 
     @Override
     public void setVisibility(int visibility) {
+        int prev = getVisibility();
         super.setVisibility(visibility);
         if (visibility != VISIBLE) {
             stopContextPolling();
-            resetAllInputs();
-        } else {
+            if (prev == VISIBLE) {
+                resetAllInputs();
+            }
+        } else if (!externalPaused && !editMode) {
             startContextPolling();
         }
     }
@@ -575,6 +906,9 @@ public class TouchGamepadOverlayView extends View {
     private void resetAllInputs() {
         uiHandler.removeCallbacks(camResetRunnable);
         uiHandler.removeCallbacks(chordTickRunnable);
+        uiHandler.removeCallbacks(pulseReleaseRunnable);
+        pulsedXInputMask = 0;
+        pulsedXInputUntilMs = 0L;
         pointerToCtrl.clear();
         for (TouchCtrl c : controls) {
             c.pressed = false;
@@ -586,6 +920,8 @@ public class TouchGamepadOverlayView extends View {
         stickKnobX = stickBaseX;
         stickKnobY = stickBaseY;
         cameraPointerId = -1;
+        camVelX = 0.0f;
+        camVelY = 0.0f;
         camRX = 0;
         camRY = 0;
         activeGraceStance = STANCE_NONE;
@@ -593,108 +929,231 @@ public class TouchGamepadOverlayView extends View {
         lastSentStance = STANCE_NONE;
     }
 
+    /* =========================================================================
+     * Layout Computation & Live Override Application
+     * ========================================================================= */
+
     @Override
     protected void onSizeChanged(int w, int h, int oldw, int oldh) {
         super.onSizeChanged(w, h, oldw, oldh);
         if (w <= 0 || h <= 0) return;
+        viewW = w;
+        viewH = h;
+        applyLayout();
+    }
 
+    private void applyLayout() {
+        if (viewW <= 0 || viewH <= 0) {
+            int gw = getWidth();
+            int gh = getHeight();
+            if (gw <= 0 || gh <= 0) return;
+            viewW = gw;
+            viewH = gh;
+        }
+        if (hudConfig == null) {
+            hudConfig = new HudLayoutConfig();
+        }
+
+        computeDefaults(viewW, viewH);
+        rebuildStickGeometry();
+        for (TouchCtrl c : controls) {
+            rebuildControlGeometry(c);
+        }
+    }
+
+    private void computeDefaults(int w, int h) {
         float u = Math.min(w, h) / 10.0f;
+        layoutUnit = u;
 
         /* Rounded corner path effect scaled cleanly to display size for curved wing paddles */
-        CornerPathEffect wingCorner = new CornerPathEffect(u * 0.14f);
-        wingFill.setPathEffect(wingCorner);
-        wingStroke.setPathEffect(wingCorner);
-        wingGlow.setPathEffect(wingCorner);
+        wingCornerEffect = new CornerPathEffect(u * 0.14f);
+        wingFill.setPathEffect(wingCornerEffect);
+        wingStroke.setPathEffect(wingCornerEffect);
+        wingGlow.setPathEffect(wingCornerEffect);
 
         /* ---- Bottom-Left: Minimal Luminous Virtual Joystick ---- */
-        stickRadius = u * 1.42f;
-        stickBaseX  = u * 2.10f;
-        stickBaseY  = h - u * 2.12f;
-        stickKnobX  = stickBaseX;
-        stickKnobY  = stickBaseY;
+        defStickR = u * 1.42f;
+        defStickX = u * 2.10f;
+        defStickY = h - u * 2.12f;
+
+        /* ---- Left Concentric Curved Stance Wings (Desain C Signature) ---- */
+        float wingIn  = defStickR + u * 0.20f;
+        float wingOut = defStickR + u * 1.22f;
+        setDefaultWing(ID_ANGEL_LIFT, wingIn, wingOut, -98f, 52f);
+        setDefaultWing(ID_DEMON_PULL, wingIn, wingOut, -38f, 52f);
+
+        /* ---- Bottom-Right: Hero Sword + Inner 4-Action Radial Arc ---- */
+        float heroR  = u * 1.04f;
+        float actR   = u * 0.66f;
+        float skillR = u * 0.66f;
+        setDefaultCircle(ID_HUMAN_SWORD,  w - u * 1.88f, h - u * 1.72f, heroR);
+        setDefaultCircle(ID_DODGE,        w - u * 4.18f, h - u * 1.48f, actR);
+        setDefaultCircle(ID_GUN,          w - u * 3.82f, h - u * 3.04f, actR);
+        setDefaultCircle(ID_HEAVY,        w - u * 2.62f, h - u * 4.06f, actR);
+        setDefaultCircle(ID_JUMP,         w - u * 1.12f, h - u * 3.94f, actR);
+
+        /* ---- Bottom-Right Outer Arc: 1-Tap Angel/Demon Attacks + Devil Trigger ---- */
+        setDefaultCircle(ID_DEVIL_TRIG,   w - u * 5.76f, h - u * 1.46f, u * 0.62f);
+        setDefaultCircle(ID_ANGEL_ATTACK, w - u * 5.46f, h - u * 3.16f, skillR);
+        setDefaultCircle(ID_DEMON_ATTACK, w - u * 4.22f, h - u * 4.68f, skillR);
+
+        /* ---- Top-Center: Pause Menu (crimson) + BACK/Menu bars (silver) ---- */
+        float topY = u * 0.76f;
+        float topR = u * 0.46f;
+        setDefaultCircle(ID_CUSTOM_PAUSE, w * 0.5f - u * 0.72f, topY, topR);
+        setDefaultCircle(ID_MENU,         w * 0.5f + u * 0.72f, topY, topR);
+
+        /* ---- MENU-only START button (bottom-center, clear of D-pad & face buttons) ---- */
+        setDefaultCircle(ID_PAUSE, w * 0.5f, h - u * 1.15f, u * 0.56f);
+
+        /* ---- MENU: D-pad cross (bottom-left) ---- */
+        float navCx = u * 2.45f, navCy = h - u * 2.45f;
+        float navOff = u * 1.12f, navR = u * 0.66f;
+        setDefaultCircle(ID_NAV_UP,    navCx,          navCy - navOff, navR);
+        setDefaultCircle(ID_NAV_DOWN,  navCx,          navCy + navOff, navR);
+        setDefaultCircle(ID_NAV_LEFT,  navCx - navOff, navCy,          navR);
+        setDefaultCircle(ID_NAV_RIGHT, navCx + navOff, navCy,          navR);
+
+        /* ---- MENU: A/B/X/Y diamond (bottom-right, Xbox arrangement) ---- */
+        float faceCx = w - u * 2.45f, faceCy = h - u * 2.45f;
+        float faceOff = u * 1.12f, faceR = u * 0.68f;
+        setDefaultCircle(ID_MENU_A, faceCx,           faceCy + faceOff, faceR * 1.08f);
+        setDefaultCircle(ID_MENU_B, faceCx + faceOff, faceCy,           faceR);
+        setDefaultCircle(ID_MENU_X, faceCx - faceOff, faceCy,           faceR);
+        setDefaultCircle(ID_MENU_Y, faceCx,           faceCy - faceOff, faceR);
+
+        /* ---- MENU: shoulders in the top corners ---- */
+        float shY = u * 0.95f, shR = u * 0.50f;
+        setDefaultCircle(ID_MENU_LT, u * 0.95f,     shY, shR);
+        setDefaultCircle(ID_MENU_LB, u * 2.20f,     shY, shR);
+        setDefaultCircle(ID_MENU_RB, w - u * 2.20f, shY, shR);
+        setDefaultCircle(ID_MENU_RT, w - u * 0.95f, shY, shR);
+
+        /* ---- Mode chip (top-center, under Custom Pause / START) ---- */
+        defChipW = u * 2.7f;
+        defChipH = u * 0.62f;
+        setDefaultCircle(ID_MODE_CHIP, w * 0.5f, u * 1.78f, defChipH * 0.5f);
+        textPaint.setTextSize(u * 0.30f);
+    }
+
+    private void setDefaultCircle(int id, float cx, float cy, float r) {
+        TouchCtrl c = findById(id);
+        if (c == null) return;
+        c.defCx = cx;
+        c.defCy = cy;
+        c.defR = r;
+    }
+
+    private void setDefaultWing(int id, float innerR, float outerR, float startDeg, float sweepDeg) {
+        TouchCtrl c = findById(id);
+        if (c == null) return;
+        c.defInnerR = innerR;
+        c.defOuterR = outerR;
+        c.defStartDeg = startDeg;
+        c.defSweepDeg = sweepDeg;
+    }
+
+    private void rebuildStickGeometry() {
+        if (viewW <= 0 || viewH <= 0) return;
+        float gScale = HudLayoutConfig.clampGlobalScale(hudConfig.globalScale);
+        float gOpacity = HudLayoutConfig.clampOpacity(hudConfig.globalOpacity);
+        HudLayoutConfig.ControlOverride ov = hudConfig.get(HudLayoutConfig.KEY_STICK);
+
+        float ctrlScale = (ov != null) ? HudLayoutConfig.clampControlScale(ov.scale) : 1.0f;
+        float ctrlOpacity = (ov != null) ? HudLayoutConfig.clampOpacity(ov.opacity) : 1.0f;
+        stickEffVisible = (ov == null) || ov.visible;
+        stickEffOpacity = Math.max(0.05f, Math.min(1.0f, gOpacity * ctrlOpacity));
+
+        stickRadius = Math.max(18.0f, defStickR * gScale * ctrlScale);
+        if (ov != null && ov.hasCustomPos()) {
+            stickBaseX = HudLayoutConfig.clampNormX(ov.normX) * viewW;
+            stickBaseY = HudLayoutConfig.clampNormY(ov.normY) * viewH;
+        } else {
+            stickBaseX = defStickX;
+            stickBaseY = defStickY;
+        }
+        if (stickPointerId == -1) {
+            stickKnobX = stickBaseX;
+            stickKnobY = stickBaseY;
+        }
+
         stickBaseGrad = new RadialGradient(
                 stickBaseX, stickBaseY, stickRadius,
                 new int[] { Color.argb(30, 10, 16, 26), Color.argb(56, 14, 20, 32), Color.argb(42, 220, 232, 248) },
                 new float[] { 0.0f, 0.88f, 1.0f },
                 Shader.TileMode.CLAMP);
         stickKnobGrad = new RadialGradient(
-                0f, 0f, stickRadius * 0.36f,
+                0f, 0f, Math.max(6.0f, stickRadius * 0.36f),
                 new int[] { Color.argb(36, 255, 255, 255), Color.argb(82, 235, 244, 255) },
                 new float[] { 0.0f, 1.0f },
                 Shader.TileMode.CLAMP);
-
-        /* ---- Left Concentric Curved Stance Wings (Desain C Signature) ---- */
-        float wingIn  = stickRadius + u * 0.20f;
-        float wingOut = stickRadius + u * 1.22f;
-        placeWing(ID_ANGEL_LIFT, stickBaseX, stickBaseY, wingIn, wingOut, -98f, 52f);
-        placeWing(ID_DEMON_PULL, stickBaseX, stickBaseY, wingIn, wingOut, -38f, 52f);
-
-        /* ---- Far-Left 3 Weapon Cycle Micro-Rings (Below Top-Left HP/DT Bars) ---- */
-        float wX = u * 0.92f;
-        float wR = u * 0.48f;
-        placeCircle(ID_CYCLE_GUN,   wX, u * 2.75f, wR);
-        placeCircle(ID_CYCLE_ANGEL, wX, u * 3.88f, wR);
-        placeCircle(ID_CYCLE_DEMON, wX, u * 5.01f, wR);
-
-        /* ---- Bottom-Right: Hero Sword + Inner 4-Action Radial Arc ---- */
-        float heroR  = u * 1.04f;
-        float actR   = u * 0.66f;
-        float skillR = u * 0.66f;
-        placeCircle(ID_HUMAN_SWORD,  w - u * 1.88f, h - u * 1.72f, heroR);
-        placeCircle(ID_DODGE,        w - u * 4.18f, h - u * 1.48f, actR);
-        placeCircle(ID_GUN,          w - u * 3.82f, h - u * 3.04f, actR);
-        placeCircle(ID_HEAVY,        w - u * 2.62f, h - u * 4.06f, actR);
-        placeCircle(ID_JUMP,         w - u * 1.12f, h - u * 3.94f, actR);
-
-        /* ---- Bottom-Right Outer Arc: 1-Tap Angel/Demon Attacks + Devil Trigger ---- */
-        placeCircle(ID_DEVIL_TRIG,   w - u * 5.76f, h - u * 1.46f, u * 0.62f);
-        placeCircle(ID_ANGEL_ATTACK, w - u * 5.46f, h - u * 3.16f, skillR);
-        placeCircle(ID_DEMON_ATTACK, w - u * 4.22f, h - u * 4.68f, skillR);
-
-        /* ---- Top-Center: Minimal Pause & Menu Rings (Clear of HP & Style Rank) ---- */
-        float topY = u * 0.76f;
-        float topR = u * 0.46f;
-        placeCircle(ID_PAUSE, w * 0.5f - u * 0.72f, topY, topR);
-        placeCircle(ID_MENU,  w * 0.5f + u * 0.72f, topY, topR);
-
-        /* ---- MENU: D-pad cross (bottom-left) ---- */
-        float navCx = u * 2.45f, navCy = h - u * 2.45f;
-        float navOff = u * 1.12f, navR = u * 0.66f;
-        placeCircle(ID_NAV_UP,    navCx,          navCy - navOff, navR);
-        placeCircle(ID_NAV_DOWN,  navCx,          navCy + navOff, navR);
-        placeCircle(ID_NAV_LEFT,  navCx - navOff, navCy,          navR);
-        placeCircle(ID_NAV_RIGHT, navCx + navOff, navCy,          navR);
-
-        /* ---- MENU: A/B/X/Y diamond (bottom-right, Xbox arrangement) ---- */
-        float faceCx = w - u * 2.45f, faceCy = h - u * 2.45f;
-        float faceOff = u * 1.12f, faceR = u * 0.68f;
-        placeCircle(ID_MENU_A, faceCx,           faceCy + faceOff, faceR * 1.08f);
-        placeCircle(ID_MENU_B, faceCx + faceOff, faceCy,           faceR);
-        placeCircle(ID_MENU_X, faceCx - faceOff, faceCy,           faceR);
-        placeCircle(ID_MENU_Y, faceCx,           faceCy - faceOff, faceR);
-
-        /* ---- MENU: shoulders in the top corners ---- */
-        float shY = u * 0.95f, shR = u * 0.50f;
-        placeCircle(ID_MENU_LT, u * 0.95f,     shY, shR);
-        placeCircle(ID_MENU_LB, u * 2.20f,     shY, shR);
-        placeCircle(ID_MENU_RB, w - u * 2.20f, shY, shR);
-        placeCircle(ID_MENU_RT, w - u * 0.95f, shY, shR);
-
-        /* ---- Mode chip (top-center, under Pause/Menu) ---- */
-        float chipW = u * 2.7f, chipH = u * 0.62f, chipCy = u * 1.78f;
-        chipRect.set(w * 0.5f - chipW * 0.5f, chipCy - chipH * 0.5f,
-                     w * 0.5f + chipW * 0.5f, chipCy + chipH * 0.5f);
-        TouchCtrl chip = findById(ID_MODE_CHIP);
-        if (chip != null) {
-            chip.cx = w * 0.5f;
-            chip.cy = chipCy;
-            chip.r = chipH * 0.5f;
-        }
-        textPaint.setTextSize(u * 0.30f);
     }
 
-    private void placeCircle(int id, float cx, float cy, float r) {
-        TouchCtrl c = findById(id);
+    private void rebuildControlGeometry(TouchCtrl c) {
+        if (c == null || viewW <= 0 || viewH <= 0) return;
+
+        float gScale = HudLayoutConfig.clampGlobalScale(hudConfig.globalScale);
+        float gOpacity = HudLayoutConfig.clampOpacity(hudConfig.globalOpacity);
+        HudLayoutConfig.ControlOverride ov = hudConfig.get(c.key);
+
+        boolean lockedVisible = HudLayoutConfig.KEY_CUSTOM_PAUSE.equals(c.key);
+        if (lockedVisible && ov != null) {
+            ov.visible = true;
+        }
+
+        float ctrlScale = (ov != null) ? HudLayoutConfig.clampControlScale(ov.scale) : 1.0f;
+        float ctrlOpacity = (ov != null) ? HudLayoutConfig.clampOpacity(ov.opacity) : 1.0f;
+        float effScale = gScale * ctrlScale;
+        c.effVisible = lockedVisible || (ov == null) || ov.visible;
+        c.effOpacity = Math.max(0.05f, Math.min(1.0f, gOpacity * ctrlOpacity));
+
+        if (c.id == ID_MODE_CHIP) {
+            float chipW = Math.max(48.0f, defChipW * effScale);
+            float chipH = Math.max(20.0f, defChipH * effScale);
+            float cx = (ov != null && ov.hasCustomPos())
+                    ? (HudLayoutConfig.clampNormX(ov.normX) * viewW) : c.defCx;
+            float cy = (ov != null && ov.hasCustomPos())
+                    ? (HudLayoutConfig.clampNormY(ov.normY) * viewH) : c.defCy;
+            chipRect.set(cx - chipW * 0.5f, cy - chipH * 0.5f,
+                         cx + chipW * 0.5f, cy + chipH * 0.5f);
+            c.cx = cx;
+            c.cy = cy;
+            c.r = chipH * 0.5f;
+            chipTextSize = Math.max(10.0f, layoutUnit * 0.30f * effScale);
+            return;
+        }
+
+        if (c.isArcWing) {
+            float innerR = Math.max(10.0f, c.defInnerR * effScale);
+            float outerR = Math.max(innerR + 12.0f, c.defOuterR * effScale);
+            float midRad = (float) Math.toRadians(c.defStartDeg + c.defSweepDeg * 0.5f);
+            float midR = (innerR + outerR) * 0.5f;
+            float targetX;
+            float targetY;
+            if (ov != null && ov.hasCustomPos()) {
+                targetX = HudLayoutConfig.clampNormX(ov.normX) * viewW;
+                targetY = HudLayoutConfig.clampNormY(ov.normY) * viewH;
+            } else {
+                /* Stays perfectly concentric with scaled stick on global scale, and scales in place on per-wing scale. */
+                float defMidR = (c.defInnerR + c.defOuterR) * 0.5f;
+                targetX = defStickX + (float) Math.cos(midRad) * (defMidR * gScale);
+                targetY = defStickY + (float) Math.sin(midRad) * (defMidR * gScale);
+            }
+            float ox = targetX - (float) Math.cos(midRad) * midR;
+            float oy = targetY - (float) Math.sin(midRad) * midR;
+            placeWing(c, ox, oy, innerR, outerR, c.defStartDeg, c.defSweepDeg);
+            return;
+        }
+
+        float r = Math.max(10.0f, c.defR * effScale);
+        float cx = (ov != null && ov.hasCustomPos())
+                ? (HudLayoutConfig.clampNormX(ov.normX) * viewW) : c.defCx;
+        float cy = (ov != null && ov.hasCustomPos())
+                ? (HudLayoutConfig.clampNormY(ov.normY) * viewH) : c.defCy;
+        placeCircle(c, cx, cy, r);
+    }
+
+    private void placeCircle(TouchCtrl c, float cx, float cy, float r) {
         if (c == null) return;
         c.cx = cx;
         c.cy = cy;
@@ -718,9 +1177,8 @@ public class TouchGamepadOverlayView extends View {
                 Shader.TileMode.CLAMP);
     }
 
-    private void placeWing(int id, float ox, float oy, float innerR, float outerR,
+    private void placeWing(TouchCtrl c, float ox, float oy, float innerR, float outerR,
                            float startDeg, float sweepDeg) {
-        TouchCtrl c = findById(id);
         if (c == null) return;
         c.arcOriginX = ox;
         c.arcOriginY = oy;
@@ -730,10 +1188,10 @@ public class TouchGamepadOverlayView extends View {
         c.sweepDeg = sweepDeg;
 
         c.wingPath.reset();
-        RectF outerRect = new RectF(ox - outerR, oy - outerR, ox + outerR, oy + outerR);
-        RectF innerRect = new RectF(ox - innerR, oy - innerR, ox + innerR, oy + innerR);
-        c.wingPath.arcTo(outerRect, startDeg, sweepDeg, true);
-        c.wingPath.arcTo(innerRect, startDeg + sweepDeg, -sweepDeg, false);
+        tmpRect.set(ox - outerR, oy - outerR, ox + outerR, oy + outerR);
+        c.wingPath.arcTo(tmpRect, startDeg, sweepDeg, true);
+        tmpRect.set(ox - innerR, oy - innerR, ox + innerR, oy + innerR);
+        c.wingPath.arcTo(tmpRect, startDeg + sweepDeg, -sweepDeg, false);
         c.wingPath.close();
 
         float midRad = (float) Math.toRadians(startDeg + sweepDeg * 0.5f);
@@ -748,13 +1206,14 @@ public class TouchGamepadOverlayView extends View {
         int cr = Color.red(c.accentColor);
         int cg = Color.green(c.accentColor);
         int cb = Color.blue(c.accentColor);
+        float gradR = Math.max(8.0f, (outerR - innerR) * 1.15f);
         c.idleGrad = new RadialGradient(
-                c.iconX, c.iconY, (outerR - innerR) * 1.15f,
+                c.iconX, c.iconY, gradR,
                 new int[] { Color.argb(46, cr, cg, cb), Color.argb(62, 10, 16, 26) },
                 new float[] { 0.0f, 1.0f },
                 Shader.TileMode.CLAMP);
         c.activeGrad = new RadialGradient(
-                c.iconX, c.iconY, (outerR - innerR) * 1.15f,
+                c.iconX, c.iconY, gradR,
                 new int[] { Color.argb(155, cr, cg, cb), Color.argb(105, cr, cg, cb) },
                 new float[] { 0.0f, 1.0f },
                 Shader.TileMode.CLAMP);
@@ -767,65 +1226,147 @@ public class TouchGamepadOverlayView extends View {
         return null;
     }
 
+    private TouchCtrl findByKey(String key) {
+        if (key == null) return null;
+        for (TouchCtrl c : controls) {
+            if (key.equals(c.key)) return c;
+        }
+        return null;
+    }
+
     /* =========================================================================
-     * Rendering (Desain C — Airy Luminous Outline-First Glass + Vector Icons)
+     * Rendering (Desain C — Airy Luminous Outline-First Glass + Edit Mode)
+     * STRICT ZERO ALLOCATIONS IN onDraw() AND ALL HELPERS CALLED BY onDraw()
      * ========================================================================= */
+
+    private static int scaleAlpha(int baseAlpha, float opacity) {
+        int a = Math.round(baseAlpha * opacity);
+        return a < 0 ? 0 : (a > 255 ? 255 : a);
+    }
+
+    private static int modulateColorAlpha(int color, float opacity) {
+        return Color.argb(
+                scaleAlpha(Color.alpha(color), opacity),
+                Color.red(color),
+                Color.green(color),
+                Color.blue(color));
+    }
 
     @Override
     protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
         if (stickRadius <= 1.0f) return;
 
-        long now = SystemClock.uptimeMillis();
-        int liveStance = computeEffectiveStance(now);
+        if (editMode && hudConfig != null && hudConfig.snapToGrid) {
+            drawSnapGrid(canvas);
+        }
 
-        if (mode == MODE_COMBAT) {
-            drawJoystick(canvas, liveStance);
+        long now = SystemClock.uptimeMillis();
+        int liveStance = editMode ? STANCE_NONE : computeEffectiveStance(now);
+        int activeMode = activeLayoutMode();
+
+        if (activeMode == MODE_COMBAT) {
+            if (stickEffVisible || editMode) {
+                float stickAlpha = stickEffVisible ? stickEffOpacity : 0.25f;
+                drawJoystick(canvas, liveStance, stickAlpha, editMode && !stickEffVisible);
+            }
         }
 
         for (TouchCtrl c : controls) {
-            if (!inMode(c)) continue;
+            if (!inActiveMode(c)) continue;
+            boolean ghost = editMode && !c.effVisible;
+            if (!c.effVisible && !editMode) continue;
+            float alpha = ghost ? 0.25f : c.effOpacity;
+
             if (c.id == ID_MODE_CHIP) {
-                drawModeChip(canvas, c);
+                drawModeChip(canvas, c, alpha, ghost);
             } else if (c.isArcWing) {
-                drawWingControl(canvas, c, liveStance, now);
+                drawWingControl(canvas, c, liveStance, now, alpha, ghost);
             } else {
-                drawCircleControl(canvas, c, liveStance, now);
+                drawCircleControl(canvas, c, liveStance, now, alpha, ghost);
             }
+        }
+
+        if (editMode && selectedEditKey != null) {
+            drawEditSelectionOverlay(canvas);
         }
     }
 
-    private void drawModeChip(Canvas canvas, TouchCtrl c) {
-        float rr = chipRect.height() * 0.5f;
-        fillPaint.setShader(null);
-        fillPaint.setColor(Color.argb(c.pressed ? 150 : 96, 10, 12, 20));
-        canvas.drawRoundRect(chipRect, rr, rr, fillPaint);
-        int accent = (mode == MODE_MENU) ? COL_GLYPH_A : COL_CRIMSON;
-        strokePaint.setStrokeWidth(Math.max(1.2f, 0.8f * dp));
-        strokePaint.setColor(Color.argb(manualMode >= 0 ? 230 : 150,
-                Color.red(accent), Color.green(accent), Color.blue(accent)));
-        canvas.drawRoundRect(chipRect, rr, rr, strokePaint);
-        textPaint.setColor(Color.argb(225, 240, 245, 255));
-        float baseline = chipRect.centerY() - (textPaint.descent() + textPaint.ascent()) * 0.5f;
-        canvas.drawText(modeLabel(), chipRect.centerX(), baseline, textPaint);
+    private void drawSnapGrid(Canvas canvas) {
+        int w = viewW > 0 ? viewW : getWidth();
+        int h = viewH > 0 ? viewH : getHeight();
+        if (w <= 0 || h <= 0) return;
+
+        for (int i = 1; i < 50; ++i) {
+            float x = w * (i * SNAP_GRID_STEP);
+            Paint p = (i == 25) ? editGridCenterPaint
+                    : ((i % 5 == 0) ? editGridMajorPaint : editGridMinorPaint);
+            canvas.drawLine(x, 0f, x, h, p);
+
+            float y = h * (i * SNAP_GRID_STEP);
+            canvas.drawLine(0f, y, w, y, p);
+        }
     }
 
-    private void drawJoystick(Canvas canvas, int liveStance) {
+    private void drawOffTag(Canvas canvas, float cx, float cy) {
+        float padX = 5.5f * dp;
+        float padY = 2.5f * dp;
+        float tw = editBadgeTextPaint.measureText(LABEL_OFF);
+        float th = editBadgeTextPaint.descent() - editBadgeTextPaint.ascent();
+        float hw = tw * 0.5f + padX;
+        float hh = th * 0.5f + padY;
+        editBoundsRect.set(cx - hw, cy - hh, cx + hw, cy + hh);
+        canvas.drawRoundRect(editBoundsRect, hh, hh, editBadgeBgPaint);
+        canvas.drawRoundRect(editBoundsRect, hh, hh, editGhostStrokePaint);
+        float baseline = cy - (editBadgeTextPaint.descent() + editBadgeTextPaint.ascent()) * 0.5f;
+        canvas.drawText(LABEL_OFF, cx, baseline, editBadgeTextPaint);
+    }
+
+    private void drawModeChip(Canvas canvas, TouchCtrl c, float alpha, boolean ghost) {
+        float rr = chipRect.height() * 0.5f;
+        fillPaint.setShader(null);
+        fillPaint.setColor(Color.argb(scaleAlpha(c.pressed ? 150 : 96, alpha), 10, 12, 20));
+        canvas.drawRoundRect(chipRect, rr, rr, fillPaint);
+
+        int m = activeLayoutMode();
+        int accent = (m == MODE_MENU) ? COL_GLYPH_A : COL_CRIMSON;
+        boolean locked = !editMode && (persistentModeOverride >= 0 || manualMode >= 0);
+        strokePaint.setStrokeWidth(Math.max(1.2f, 0.8f * dp));
+        strokePaint.setColor(Color.argb(scaleAlpha(locked ? 230 : 150, alpha),
+                Color.red(accent), Color.green(accent), Color.blue(accent)));
+        canvas.drawRoundRect(chipRect, rr, rr, strokePaint);
+
+        float oldSize = textPaint.getTextSize();
+        textPaint.setTextSize(chipTextSize);
+        textPaint.setColor(Color.argb(scaleAlpha(225, alpha), 240, 245, 255));
+        float baseline = chipRect.centerY() - (textPaint.descent() + textPaint.ascent()) * 0.5f;
+        canvas.drawText(modeLabel(), chipRect.centerX(), baseline, textPaint);
+        textPaint.setTextSize(oldSize);
+
+        if (ghost) {
+            canvas.drawRoundRect(chipRect, rr, rr, editGhostStrokePaint);
+            drawOffTag(canvas, chipRect.centerX(), chipRect.centerY());
+        }
+    }
+
+    private void drawJoystick(Canvas canvas, int liveStance, float alpha, boolean ghost) {
         /* Subtle translucent frosted disk */
         fillPaint.setShader(stickBaseGrad);
+        fillPaint.setAlpha(scaleAlpha(255, alpha));
         canvas.drawCircle(stickBaseX, stickBaseY, stickRadius, fillPaint);
         fillPaint.setShader(null);
+        fillPaint.setAlpha(255);
 
         /* Sleek hairline outer rim */
         int rimCol = (liveStance == STANCE_ANGEL) ? COL_ANGEL
                 : (liveStance == STANCE_DEMON) ? COL_DEMON : COL_WHITE;
         strokePaint.setStrokeWidth(Math.max(1.4f, 0.80f * dp));
-        strokePaint.setColor(Color.argb(stickPointerId != -1 ? 210 : 135,
+        strokePaint.setColor(Color.argb(scaleAlpha(stickPointerId != -1 ? 210 : 135, alpha),
                 Color.red(rimCol), Color.green(rimCol), Color.blue(rimCol)));
         canvas.drawCircle(stickBaseX, stickBaseY, stickRadius, strokePaint);
 
         /* Subtle cardinal direction micro-triangles inside the stick rim */
-        iconFill.setColor(Color.argb(115, 225, 235, 248));
+        iconFill.setColor(Color.argb(scaleAlpha(115, alpha), 225, 235, 248));
         float tickDist = stickRadius * 0.85f;
         float tickSz = stickRadius * 0.065f;
         drawTinyTriangle(canvas, stickBaseX, stickBaseY - tickDist, tickSz, 0f);
@@ -838,18 +1379,26 @@ public class TouchGamepadOverlayView extends View {
         canvas.save();
         canvas.translate(stickKnobX, stickKnobY);
         fillPaint.setShader(stickKnobGrad);
+        fillPaint.setAlpha(scaleAlpha(255, alpha));
         canvas.drawCircle(0f, 0f, knobR, fillPaint);
         fillPaint.setShader(null);
+        fillPaint.setAlpha(255);
 
         glowPaint.setStrokeWidth(Math.max(2.6f, 1.9f * dp));
-        glowPaint.setColor(Color.argb(stickPointerId != -1 ? 58 : 24,
+        glowPaint.setColor(Color.argb(scaleAlpha(stickPointerId != -1 ? 58 : 24, alpha),
                 Color.red(rimCol), Color.green(rimCol), Color.blue(rimCol)));
         canvas.drawCircle(0f, 0f, knobR, glowPaint);
 
         strokePaint.setStrokeWidth(Math.max(1.6f, 0.95f * dp));
-        strokePaint.setColor(Color.argb(stickPointerId != -1 ? 245 : 185, 245, 250, 255));
+        strokePaint.setColor(Color.argb(scaleAlpha(stickPointerId != -1 ? 245 : 185, alpha),
+                245, 250, 255));
         canvas.drawCircle(0f, 0f, knobR, strokePaint);
         canvas.restore();
+
+        if (ghost) {
+            canvas.drawCircle(stickBaseX, stickBaseY, stickRadius, editGhostStrokePaint);
+            drawOffTag(canvas, stickBaseX, stickBaseY);
+        }
     }
 
     private void drawTinyTriangle(Canvas canvas, float x, float y, float sz, float rotDeg) {
@@ -865,8 +1414,9 @@ public class TouchGamepadOverlayView extends View {
         canvas.restore();
     }
 
-    private void drawWingControl(Canvas canvas, TouchCtrl c, int liveStance, long now) {
-        boolean engaged = c.pressed || now < c.pulseHoldUntilMs;
+    private void drawWingControl(Canvas canvas, TouchCtrl c, int liveStance, long now,
+                                 float alpha, boolean ghost) {
+        boolean engaged = !editMode && (c.pressed || now < c.pulseHoldUntilMs);
         boolean stanceLit = engaged || (liveStance != STANCE_NONE && liveStance == c.chordStance);
 
         int cr = Color.red(c.accentColor);
@@ -874,26 +1424,35 @@ public class TouchGamepadOverlayView extends View {
         int cb = Color.blue(c.accentColor);
 
         wingFill.setShader(engaged ? c.activeGrad : c.idleGrad);
+        wingFill.setAlpha(scaleAlpha(255, alpha));
         canvas.drawPath(c.wingPath, wingFill);
         wingFill.setShader(null);
+        wingFill.setAlpha(255);
 
         /* Whisper-soft outer glow halo */
         wingGlow.setStrokeWidth(Math.max(3.0f, 2.2f * dp));
-        wingGlow.setColor(Color.argb(engaged ? 95 : (stanceLit ? 56 : 26), cr, cg, cb));
+        wingGlow.setColor(Color.argb(scaleAlpha(engaged ? 95 : (stanceLit ? 56 : 26), alpha), cr, cg, cb));
         canvas.drawPath(c.wingPath, wingGlow);
 
         /* Crisp sleek hairline border */
         wingStroke.setStrokeWidth(Math.max(1.5f, 0.95f * dp));
-        wingStroke.setColor(Color.argb(engaged ? 255 : (stanceLit ? 240 : 205), cr, cg, cb));
+        wingStroke.setColor(Color.argb(scaleAlpha(engaged ? 255 : (stanceLit ? 240 : 205), alpha), cr, cg, cb));
         canvas.drawPath(c.wingPath, wingStroke);
 
         int iconCol = engaged ? Color.WHITE
                 : Color.argb(245, Math.min(255, cr + 75), Math.min(255, cg + 75), Math.min(255, cb + 75));
-        drawIcon(canvas, c.icon, c.iconX, c.iconY, c.iconSize * (engaged ? 1.07f : 1.0f), iconCol);
+        drawIcon(canvas, c.icon, c.iconX, c.iconY, c.iconSize * (engaged ? 1.07f : 1.0f),
+                modulateColorAlpha(iconCol, alpha), alpha);
+
+        if (ghost) {
+            canvas.drawPath(c.wingPath, editGhostStrokePaint);
+            drawOffTag(canvas, c.iconX, c.iconY);
+        }
     }
 
-    private void drawCircleControl(Canvas canvas, TouchCtrl c, int liveStance, long now) {
-        boolean engaged = c.pressed || now < c.pulseHoldUntilMs;
+    private void drawCircleControl(Canvas canvas, TouchCtrl c, int liveStance, long now,
+                                   float alpha, boolean ghost) {
+        boolean engaged = !editMode && (c.pressed || now < c.pulseHoldUntilMs);
         boolean stanceWarm = (c.chordStance != STANCE_NONE && liveStance == c.chordStance);
 
         int ringColor = c.accentColor;
@@ -906,28 +1465,30 @@ public class TouchGamepadOverlayView extends View {
 
         /* Frosted glass fill */
         fillPaint.setShader(engaged ? c.activeGrad : c.idleGrad);
+        fillPaint.setAlpha(scaleAlpha(255, alpha));
         canvas.drawCircle(c.cx, c.cy, c.r, fillPaint);
         fillPaint.setShader(null);
+        fillPaint.setAlpha(255);
 
         /* Whisper-soft outer glow halo */
         boolean colored = (ringColor != COL_WHITE && ringColor != COL_SILVER);
         glowPaint.setStrokeWidth(Math.max(2.6f, (c.isHero ? 2.6f : 2.1f) * dp));
         int haloAlpha = engaged ? 90 : (stanceWarm ? 55 : (colored ? 36 : (c.isHero ? 28 : 18)));
-        glowPaint.setColor(Color.argb(haloAlpha, cr, cg, cb));
+        glowPaint.setColor(Color.argb(scaleAlpha(haloAlpha, alpha), cr, cg, cb));
         canvas.drawCircle(c.cx, c.cy, c.r, glowPaint);
 
         /* Crisp razor-thin hairline luminous ring */
         float sw = Math.max(1.4f, (c.isHero ? 1.15f : 0.85f) * dp);
         strokePaint.setStrokeWidth(sw);
         int strokeAlpha = engaged ? 255 : (stanceWarm ? 240 : (c.isHero ? 225 : (colored ? 205 : 170)));
-        strokePaint.setColor(Color.argb(strokeAlpha, cr, cg, cb));
+        strokePaint.setColor(Color.argb(scaleAlpha(strokeAlpha, alpha), cr, cg, cb));
         canvas.drawCircle(c.cx, c.cy, c.r, strokePaint);
 
-        /* Delicate inner concentric hairline for Hero Sword & Devil Trigger */
-        if (c.isHero || c.id == ID_DEVIL_TRIG) {
+        /* Delicate inner concentric hairline for Hero Sword, Devil Trigger & Custom Pause */
+        if (c.isHero || c.id == ID_DEVIL_TRIG || c.id == ID_CUSTOM_PAUSE) {
             strokePaint.setStrokeWidth(Math.max(1.0f, 0.55f * dp));
-            strokePaint.setColor(Color.argb(engaged ? 150 : 52, cr, cg, cb));
-            canvas.drawCircle(c.cx, c.cy, c.r * 0.88f, strokePaint);
+            strokePaint.setColor(Color.argb(scaleAlpha(engaged ? 150 : 68, alpha), cr, cg, cb));
+            canvas.drawCircle(c.cx, c.cy, c.r * 0.86f, strokePaint);
         }
 
         /* Crisp large vector icon */
@@ -940,14 +1501,116 @@ public class TouchGamepadOverlayView extends View {
             icColor = Color.argb(242, 246, 250, 255);
         }
         float scale = engaged ? 1.07f : 1.0f;
-        drawControlIcon(canvas, c, c.iconSize * scale, icColor);
+        drawControlIcon(canvas, c, c.iconSize * scale, modulateColorAlpha(icColor, alpha), alpha);
+
+        if (ghost) {
+            canvas.drawCircle(c.cx, c.cy, c.r, editGhostStrokePaint);
+            drawOffTag(canvas, c.cx, c.cy);
+        }
+    }
+
+    private void drawEditSelectionOverlay(Canvas canvas) {
+        if (!isKeyInMode(selectedEditKey, editLayoutMode)) return;
+
+        float pad = 5.0f * dp;
+        float cx;
+        float cy;
+        String badgeLabel;
+
+        if (HudLayoutConfig.KEY_STICK.equals(selectedEditKey)) {
+            cx = stickBaseX;
+            cy = stickBaseY;
+            badgeLabel = STICK_DISPLAY_NAME;
+            float hr = stickRadius + pad;
+            canvas.drawCircle(cx, cy, hr, editSelectHaloPaint);
+            canvas.drawCircle(cx, cy, hr, editSelectStrokePaint);
+            editBoundsRect.set(cx - hr, cy - hr, cx + hr, cy + hr);
+        } else {
+            TouchCtrl c = findByKey(selectedEditKey);
+            if (c == null) return;
+            cx = c.cx;
+            cy = c.cy;
+            badgeLabel = c.displayName;
+            if (c.id == ID_MODE_CHIP) {
+                editBoundsRect.set(chipRect.left - pad, chipRect.top - pad,
+                        chipRect.right + pad, chipRect.bottom + pad);
+                float rr = editBoundsRect.height() * 0.5f;
+                canvas.drawRoundRect(editBoundsRect, rr, rr, editSelectHaloPaint);
+                canvas.drawRoundRect(editBoundsRect, rr, rr, editSelectStrokePaint);
+            } else if (c.isArcWing) {
+                editSelectHaloPaint.setPathEffect(wingCornerEffect);
+                editSelectStrokePaint.setPathEffect(wingCornerEffect);
+                canvas.drawPath(c.wingPath, editSelectHaloPaint);
+                canvas.drawPath(c.wingPath, editSelectStrokePaint);
+                editSelectHaloPaint.setPathEffect(null);
+                editSelectStrokePaint.setPathEffect(null);
+                c.wingPath.computeBounds(wingBoundsRect, true);
+                editBoundsRect.set(wingBoundsRect.left - pad, wingBoundsRect.top - pad,
+                        wingBoundsRect.right + pad, wingBoundsRect.bottom + pad);
+            } else {
+                float hr = c.r + pad;
+                canvas.drawCircle(cx, cy, hr, editSelectHaloPaint);
+                canvas.drawCircle(cx, cy, hr, editSelectStrokePaint);
+                editBoundsRect.set(cx - hr, cy - hr, cx + hr, cy + hr);
+            }
+        }
+
+        /* Crisp corner L-brackets around selected bounding box */
+        float bl = Math.min(10f * dp, Math.min(editBoundsRect.width(), editBoundsRect.height()) * 0.25f);
+        float l = editBoundsRect.left;
+        float t = editBoundsRect.top;
+        float r = editBoundsRect.right;
+        float b = editBoundsRect.bottom;
+        canvas.drawLine(l, t, l + bl, t, editSelectStrokePaint);
+        canvas.drawLine(l, t, l, t + bl, editSelectStrokePaint);
+        canvas.drawLine(r, t, r - bl, t, editSelectStrokePaint);
+        canvas.drawLine(r, t, r, t + bl, editSelectStrokePaint);
+        canvas.drawLine(l, b, l + bl, b, editSelectStrokePaint);
+        canvas.drawLine(l, b, l, b - bl, editSelectStrokePaint);
+        canvas.drawLine(r, b, r - bl, b, editSelectStrokePaint);
+        canvas.drawLine(r, b, r, b - bl, editSelectStrokePaint);
+
+        /* Subtle center crosshair ticks */
+        float ch = 4.5f * dp;
+        canvas.drawLine(cx - ch, cy, cx + ch, cy, editSelectStrokePaint);
+        canvas.drawLine(cx, cy - ch, cx, cy + ch, editSelectStrokePaint);
+
+        /* Floating name badge above (or below if near top edge) */
+        if (badgeLabel != null) {
+            float tw = editBadgeTextPaint.measureText(badgeLabel);
+            float th = editBadgeTextPaint.descent() - editBadgeTextPaint.ascent();
+            float badgeW = tw + 14f * dp;
+            float badgeH = th + 7f * dp;
+            float margin = 6f * dp;
+            int w = viewW > 0 ? viewW : getWidth();
+            int h = viewH > 0 ? viewH : getHeight();
+
+            float bx = cx - badgeW * 0.5f;
+            if (bx < margin) bx = margin;
+            if (bx + badgeW > w - margin) bx = Math.max(margin, w - margin - badgeW);
+
+            float by = t - badgeH - 6f * dp;
+            if (by < margin) {
+                by = b + 6f * dp;
+            }
+            if (by + badgeH > h - margin) {
+                by = Math.max(margin, h - margin - badgeH);
+            }
+
+            tmpRect.set(bx, by, bx + badgeW, by + badgeH);
+            float br = badgeH * 0.45f;
+            canvas.drawRoundRect(tmpRect, br, br, editBadgeBgPaint);
+            canvas.drawRoundRect(tmpRect, br, br, editBadgeStrokePaint);
+            float baseline = tmpRect.centerY() - (editBadgeTextPaint.descent() + editBadgeTextPaint.ascent()) * 0.5f;
+            canvas.drawText(badgeLabel, tmpRect.centerX(), baseline, editBadgeTextPaint);
+        }
     }
 
     /* =========================================================================
-     * Custom Native Vector Iconography (Zero Console Letters)
+     * Custom Native Vector Iconography (Zero Console Letters in Combat)
      * ========================================================================= */
 
-    private void drawIcon(Canvas canvas, int icon, float cx, float cy, float s, int color) {
+    private void drawIcon(Canvas canvas, int icon, float cx, float cy, float s, int color, float alpha) {
         iconFill.setColor(color);
         iconStroke.setColor(color);
         iconStroke.setStrokeWidth(Math.max(2.0f, s * 0.13f));
@@ -984,16 +1647,13 @@ public class TouchGamepadOverlayView extends View {
                 drawAxeIcon(canvas, s);
                 break;
             case ICON_DT_FLAME:
-                drawDtFlameIcon(canvas, s);
+                drawDtFlameIcon(canvas, s, alpha);
                 break;
-            case ICON_PAUSE:
-                drawPauseIcon(canvas, s);
+            case ICON_CUSTOM_PAUSE:
+                drawCustomPauseIcon(canvas, s);
                 break;
             case ICON_MENU:
                 drawMenuIcon(canvas, s);
-                break;
-            case ICON_PISTOL_MINI:
-                drawSinglePistolIcon(canvas, s);
                 break;
             default:
                 break;
@@ -1002,11 +1662,13 @@ public class TouchGamepadOverlayView extends View {
         canvas.restore();
     }
 
-    private void drawControlIcon(Canvas canvas, TouchCtrl c, float s, int color) {
+    private void drawControlIcon(Canvas canvas, TouchCtrl c, float s, int color, float alpha) {
         if (c.icon == ICON_GLYPH && c.label != null) {
             textPaint.setColor(color);
             float old = textPaint.getTextSize();
-            textPaint.setTextSize(s * (c.label.length() > 1 ? 1.05f : 1.45f));
+            float textScale = (c.label.length() <= 1) ? 1.45f
+                    : (c.label.length() <= 2 ? 1.05f : 0.54f);
+            textPaint.setTextSize(s * textScale);
             float baseline = c.iconY - (textPaint.descent() + textPaint.ascent()) * 0.5f;
             canvas.drawText(c.label, c.iconX, baseline, textPaint);
             textPaint.setTextSize(old);
@@ -1023,11 +1685,11 @@ public class TouchGamepadOverlayView extends View {
             canvas.drawPath(tmpPath, iconStroke);
             canvas.restore();
         } else {
-            drawIcon(canvas, c.icon, c.iconX, c.iconY, s, color);
+            drawIcon(canvas, c.icon, c.iconX, c.iconY, s, color, alpha);
         }
     }
 
-    /** Diagonal Rebellion greatsword (hero primary attack) */
+    /** Diagonal Rebellion greatsword (hero primary attack — blade points up-left) */
     private void drawSwordIcon(Canvas canvas, float s) {
         canvas.rotate(-42f); /* blade tip points up-left (facing left) */
         /* Blade */
@@ -1059,7 +1721,6 @@ public class TouchGamepadOverlayView extends View {
 
     /** Dynamic sweeping dash bolt (Dodge / Evade / Angel Boost) */
     private void drawDodgeIcon(Canvas canvas, float s) {
-        /* Bold dynamic forward bolt */
         tmpPath.reset();
         tmpPath.moveTo(-s * 0.42f, -s * 0.72f);
         tmpPath.lineTo(s * 0.74f, -s * 0.10f);
@@ -1083,7 +1744,6 @@ public class TouchGamepadOverlayView extends View {
             canvas.save();
             canvas.scale(dir, 1f);
             canvas.rotate(-25f);
-            /* Long barrel + slide */
             tmpPath.reset();
             tmpPath.moveTo(-s * 0.40f, -s * 0.28f);
             tmpPath.lineTo(s * 0.86f, -s * 0.28f);
@@ -1099,25 +1759,8 @@ public class TouchGamepadOverlayView extends View {
         }
     }
 
-    /** Single sleek handgun silhouette (Weapon cycle) */
-    private void drawSinglePistolIcon(Canvas canvas, float s) {
-        canvas.rotate(-16f);
-        tmpPath.reset();
-        tmpPath.moveTo(-s * 0.66f, -s * 0.34f);
-        tmpPath.lineTo(s * 0.84f, -s * 0.34f);
-        tmpPath.lineTo(s * 0.84f, -s * 0.02f);
-        tmpPath.lineTo(-s * 0.08f, -s * 0.02f);
-        tmpPath.lineTo(-s * 0.28f, s * 0.64f);
-        tmpPath.lineTo(-s * 0.60f, s * 0.58f);
-        tmpPath.lineTo(-s * 0.44f, -s * 0.02f);
-        tmpPath.lineTo(-s * 0.70f, -s * 0.10f);
-        tmpPath.close();
-        canvas.drawPath(tmpPath, iconFill);
-    }
-
     /** Sweeping crescent cleave wave (Heavy / Launcher / Interact) */
     private void drawHeavySlashIcon(Canvas canvas, float s) {
-        /* Main sweeping crescent blade arc */
         tmpPath.reset();
         tmpPath.moveTo(-s * 0.72f, s * 0.68f);
         tmpPath.cubicTo(s * 0.66f, s * 0.60f, s * 0.82f, -s * 0.54f, -s * 0.18f, -s * 0.84f);
@@ -1125,7 +1768,6 @@ public class TouchGamepadOverlayView extends View {
         tmpPath.close();
         canvas.drawPath(tmpPath, iconFill);
 
-        /* Inner echo slash */
         tmpPath.reset();
         tmpPath.moveTo(-s * 0.66f, s * 0.32f);
         tmpPath.quadTo(s * 0.10f, s * 0.10f, -s * 0.16f, -s * 0.48f);
@@ -1136,7 +1778,6 @@ public class TouchGamepadOverlayView extends View {
 
     /** Double upward leap chevron (Jump / Confirm) */
     private void drawJumpIcon(Canvas canvas, float s) {
-        /* Upper bold chevron */
         tmpPath.reset();
         tmpPath.moveTo(0f, -s * 0.80f);
         tmpPath.lineTo(s * 0.74f, -s * 0.08f);
@@ -1147,7 +1788,6 @@ public class TouchGamepadOverlayView extends View {
         tmpPath.close();
         canvas.drawPath(tmpPath, iconFill);
 
-        /* Lower echo chevron */
         tmpPath.reset();
         tmpPath.moveTo(0f, -s * 0.14f);
         tmpPath.lineTo(s * 0.60f, s * 0.46f);
@@ -1176,7 +1816,6 @@ public class TouchGamepadOverlayView extends View {
             canvas.drawPath(tmpPath, iconFill);
             canvas.restore();
         }
-        /* Subtle upward grapple dart between wings */
         tmpPath.reset();
         tmpPath.moveTo(0f, -s * 0.62f);
         tmpPath.lineTo(s * 0.16f, -s * 0.32f);
@@ -1188,7 +1827,6 @@ public class TouchGamepadOverlayView extends View {
 
     /** Fiery Demon Horn/Flame crest (Demon Pull — RT+X curved orange wing) */
     private void drawDemonFlameIcon(Canvas canvas, float s) {
-        /* Central demonic flame silhouette */
         tmpPath.reset();
         tmpPath.moveTo(0f, -s * 0.82f);
         tmpPath.cubicTo(s * 0.24f, -s * 0.44f, s * 0.44f, -s * 0.28f, s * 0.36f, -s * 0.58f);
@@ -1201,11 +1839,9 @@ public class TouchGamepadOverlayView extends View {
 
     /** Curved Osiris Angel Scythe (1-Tap Angel Attack LT+Y & Angel Weapon Cycle) */
     private void drawScytheIcon(Canvas canvas, float s) {
-        /* Long diagonal staff */
         iconStroke.setStrokeWidth(Math.max(2.2f, s * 0.15f));
         canvas.drawLine(-s * 0.58f, s * 0.72f, s * 0.36f, -s * 0.58f, iconStroke);
 
-        /* Sweeping crescent scythe blade */
         tmpPath.reset();
         tmpPath.moveTo(s * 0.38f, -s * 0.62f);
         tmpPath.cubicTo(-s * 0.08f, -s * 0.88f, -s * 0.74f, -s * 0.54f, -s * 0.76f, s * 0.04f);
@@ -1217,11 +1853,9 @@ public class TouchGamepadOverlayView extends View {
     /** Arbiter Demon Battle Axe (1-Tap Demon Attack RT+Y & Demon Weapon Cycle) */
     private void drawAxeIcon(Canvas canvas, float s) {
         canvas.rotate(36f);
-        /* Heavy haft */
         iconStroke.setStrokeWidth(Math.max(2.4f, s * 0.16f));
         canvas.drawLine(0f, -s * 0.80f, 0f, s * 0.84f, iconStroke);
 
-        /* Twin heavy axe blades */
         for (int dir = -1; dir <= 1; dir += 2) {
             canvas.save();
             canvas.scale(dir, 1f);
@@ -1236,7 +1870,7 @@ public class TouchGamepadOverlayView extends View {
     }
 
     /** Pulsing Devil Trigger Flame Orb */
-    private void drawDtFlameIcon(Canvas canvas, float s) {
+    private void drawDtFlameIcon(Canvas canvas, float s, float alpha) {
         tmpPath.reset();
         tmpPath.moveTo(0f, -s * 0.88f);
         tmpPath.cubicTo(s * 0.28f, -s * 0.38f, s * 0.70f, -s * 0.08f, s * 0.56f, s * 0.46f);
@@ -1247,7 +1881,7 @@ public class TouchGamepadOverlayView extends View {
         canvas.drawPath(tmpPath, iconFill);
 
         /* Inner ember notch */
-        iconFill.setColor(Color.argb(155, 20, 8, 12));
+        iconFill.setColor(Color.argb(scaleAlpha(155, alpha), 20, 8, 12));
         tmpPath.reset();
         tmpPath.moveTo(0f, -s * 0.05f);
         tmpPath.cubicTo(s * 0.22f, s * 0.22f, s * 0.18f, s * 0.54f, 0f, s * 0.62f);
@@ -1256,18 +1890,28 @@ public class TouchGamepadOverlayView extends View {
         canvas.drawPath(tmpPath, iconFill);
     }
 
-    /** Crisp Pause (||) */
-    private void drawPauseIcon(Canvas canvas, float s) {
-        float bw = s * 0.28f;
-        float bh = s * 0.70f;
-        float gap = s * 0.17f;
-        tmpRect.set(-gap - bw, -bh, -gap, bh);
-        canvas.drawRoundRect(tmpRect, bw * 0.35f, bw * 0.35f, iconFill);
-        tmpRect.set(gap, -bh, gap + bw, bh);
-        canvas.drawRoundRect(tmpRect, bw * 0.35f, bw * 0.35f, iconFill);
+    /** Crimson Custom Pause (double vertical pause bars + slider notches) */
+    private void drawCustomPauseIcon(Canvas canvas, float s) {
+        float bw = s * 0.24f;
+        float bh = s * 0.68f;
+        float cx = s * 0.34f;
+        float cr = bw * 0.42f;
+        /* Two vertical pause rails */
+        tmpRect.set(-cx - bw * 0.5f, -bh, -cx + bw * 0.5f, bh);
+        canvas.drawRoundRect(tmpRect, cr, cr, iconFill);
+        tmpRect.set(cx - bw * 0.5f, -bh, cx + bw * 0.5f, bh);
+        canvas.drawRoundRect(tmpRect, cr, cr, iconFill);
+
+        /* Subtle slider thumb bars (upper-left & lower-right) */
+        float kw = s * 0.27f;
+        float kh = s * 0.14f;
+        tmpRect.set(-cx - kw, -s * 0.30f - kh, -cx + kw, -s * 0.30f + kh);
+        canvas.drawRoundRect(tmpRect, kh * 0.6f, kh * 0.6f, iconFill);
+        tmpRect.set(cx - kw, s * 0.24f - kh, cx + kw, s * 0.24f + kh);
+        canvas.drawRoundRect(tmpRect, kh * 0.6f, kh * 0.6f, iconFill);
     }
 
-    /** Crisp Menu (three bars) */
+    /** Crisp Back / Select Menu (three bars) */
     private void drawMenuIcon(Canvas canvas, float s) {
         iconStroke.setStrokeWidth(Math.max(2.0f, s * 0.15f));
         float hw = s * 0.68f;
@@ -1278,11 +1922,247 @@ public class TouchGamepadOverlayView extends View {
     }
 
     /* =========================================================================
+     * Edit Mode Touch Handling (Drag Anywhere, No Jump, Snap-to-Grid, Clamp)
+     * ========================================================================= */
+
+    private boolean onEditTouchEvent(MotionEvent event) {
+        int action = event.getActionMasked();
+        int idx    = event.getActionIndex();
+        int pid    = event.getPointerId(idx);
+
+        switch (action) {
+            case MotionEvent.ACTION_DOWN:
+            case MotionEvent.ACTION_POINTER_DOWN: {
+                if (editDragPointerId != -1) {
+                    return true; /* single-finger precision drag in Edit Mode */
+                }
+                float x = event.getX(idx);
+                float y = event.getY(idx);
+                String hitKey = findEditControlKeyAt(x, y);
+                if (hitKey != null) {
+                    selectedEditKey = hitKey;
+                    editDragPointerId = pid;
+                    editDragKey = hitKey;
+                    editDownX = x;
+                    editDownY = y;
+                    editDragMoved = false;
+                    getControlCenter(hitKey, editCenterTmp);
+                    editDragOffsetX = editCenterTmp[0] - x;
+                    editDragOffsetY = editCenterTmp[1] - y;
+                    notifyEditSelected(hitKey);
+                    invalidate();
+                }
+                return true;
+            }
+            case MotionEvent.ACTION_MOVE: {
+                if (editDragPointerId == -1 || editDragKey == null || viewW <= 0 || viewH <= 0) {
+                    return true;
+                }
+                int pidx = event.findPointerIndex(editDragPointerId);
+                if (pidx < 0) return true;
+                float x = event.getX(pidx);
+                float y = event.getY(pidx);
+                if (!editDragMoved) {
+                    float slop = 3.0f * dp;
+                    if (Math.hypot(x - editDownX, y - editDownY) < slop) {
+                        return true;
+                    }
+                    editDragMoved = true;
+                }
+
+                float newCx = x + editDragOffsetX;
+                float newCy = y + editDragOffsetY;
+                float normX = newCx / (float) viewW;
+                float normY = newCy / (float) viewH;
+
+                if (hudConfig != null && hudConfig.snapToGrid) {
+                    normX = Math.round(normX / SNAP_GRID_STEP) * SNAP_GRID_STEP;
+                    normY = Math.round(normY / SNAP_GRID_STEP) * SNAP_GRID_STEP;
+                }
+                normX = HudLayoutConfig.clampNormX(normX);
+                normY = HudLayoutConfig.clampNormY(normY);
+
+                HudLayoutConfig.ControlOverride ov = hudConfig.getOrCreate(editDragKey);
+                ov.normX = normX;
+                ov.normY = normY;
+
+                if (HudLayoutConfig.KEY_STICK.equals(editDragKey)) {
+                    rebuildStickGeometry();
+                } else {
+                    rebuildControlGeometry(findByKey(editDragKey));
+                }
+                invalidate();
+
+                OnEditSelectionListener listener = editSelectionListener;
+                if (listener != null) {
+                    listener.onEditControlMoved(editDragKey, normX, normY);
+                }
+                return true;
+            }
+            case MotionEvent.ACTION_UP:
+            case MotionEvent.ACTION_POINTER_UP:
+            case MotionEvent.ACTION_CANCEL: {
+                if (pid == editDragPointerId || action == MotionEvent.ACTION_CANCEL) {
+                    editDragPointerId = -1;
+                    editDragKey = null;
+                    editDragMoved = false;
+                    invalidate();
+                }
+                return true;
+            }
+            default:
+                return true;
+        }
+    }
+
+    private String findEditControlKeyAt(float x, float y) {
+        int modeBit = (editLayoutMode == MODE_MENU) ? M_MENU : M_COMBAT;
+
+        /* 0. Prefer currently selected non-stick control if hit (easy adjustment on overlap) */
+        if (selectedEditKey != null && !HudLayoutConfig.KEY_STICK.equals(selectedEditKey)) {
+            TouchCtrl sel = findByKey(selectedEditKey);
+            if (sel != null && (sel.modes & modeBit) != 0 && hitTestCtrlForEdit(sel, x, y)) {
+                return sel.key;
+            }
+        }
+
+        /* 1. Mode chip */
+        TouchCtrl chip = findById(ID_MODE_CHIP);
+        if (chip != null && (chip.modes & modeBit) != 0 && hitTestCtrlForEdit(chip, x, y)) {
+            return chip.key;
+        }
+
+        /* 2. Curved stance wing paddles */
+        for (TouchCtrl c : controls) {
+            if (!c.isArcWing || (c.modes & modeBit) == 0) continue;
+            if (hitTestCtrlForEdit(c, x, y)) {
+                return c.key;
+            }
+        }
+
+        /* 3. Circular controls (nearest-center selection with minimum grab radius for small buttons) */
+        TouchCtrl best = null;
+        float bestDistSq = Float.MAX_VALUE;
+        float minGrabR = 20f * dp;
+        for (TouchCtrl c : controls) {
+            if (c.isArcWing || c.id == ID_MODE_CHIP || (c.modes & modeBit) == 0) continue;
+            float dx = x - c.cx;
+            float dy = y - c.cy;
+            float hr = Math.max(c.r * 1.15f, minGrabR);
+            float d2 = dx * dx + dy * dy;
+            if (d2 <= hr * hr && d2 < bestDistSq) {
+                bestDistSq = d2;
+                best = c;
+            }
+        }
+        if (best != null) return best.key;
+
+        /* 4. Virtual Left Stick (COMBAT mode) */
+        if (modeBit == M_COMBAT) {
+            float dx = x - stickBaseX;
+            float dy = y - stickBaseY;
+            float hr = stickRadius * 1.06f;
+            if (dx * dx + dy * dy <= hr * hr) {
+                return HudLayoutConfig.KEY_STICK;
+            }
+        }
+        return null;
+    }
+
+    private boolean hitTestCtrlForEdit(TouchCtrl c, float x, float y) {
+        if (c.id == ID_MODE_CHIP) {
+            float pad = Math.max(chipRect.height() * 0.35f, 8f * dp);
+            return x >= chipRect.left - pad && x <= chipRect.right + pad
+                    && y >= chipRect.top - pad && y <= chipRect.bottom + pad;
+        }
+        if (c.isArcWing) {
+            float dx = x - c.arcOriginX;
+            float dy = y - c.arcOriginY;
+            float dist = (float) Math.hypot(dx, dy);
+            float padR = Math.max((c.outerR - c.innerR) * 0.14f, 6f * dp);
+            if (dist >= c.innerR - padR && dist <= c.outerR + padR) {
+                float deg = (float) Math.toDegrees(Math.atan2(dy, dx));
+                if (isAngleInArc(deg, c.startDeg - 3.5f, c.sweepDeg + 7.0f)) {
+                    return true;
+                }
+            }
+            /* Fallback center hit if wing was scaled very small */
+            float icDx = x - c.iconX;
+            float icDy = y - c.iconY;
+            float grab = Math.max(c.r, 18f * dp);
+            return icDx * icDx + icDy * icDy <= grab * grab;
+        }
+        float dx = x - c.cx;
+        float dy = y - c.cy;
+        float hr = Math.max(c.r * 1.15f, 20f * dp);
+        return dx * dx + dy * dy <= hr * hr;
+    }
+
+    private void getControlCenter(String key, float[] outXY) {
+        if (HudLayoutConfig.KEY_STICK.equals(key)) {
+            outXY[0] = stickBaseX;
+            outXY[1] = stickBaseY;
+            return;
+        }
+        TouchCtrl c = findByKey(key);
+        if (c != null) {
+            outXY[0] = c.cx;
+            outXY[1] = c.cy;
+            return;
+        }
+        outXY[0] = viewW * 0.5f;
+        outXY[1] = viewH * 0.5f;
+    }
+
+    private void notifyEditSelected(String key) {
+        OnEditSelectionListener listener = editSelectionListener;
+        if (listener == null || key == null) return;
+
+        String displayName;
+        if (HudLayoutConfig.KEY_STICK.equals(key)) {
+            displayName = STICK_DISPLAY_NAME;
+        } else {
+            TouchCtrl c = findByKey(key);
+            if (c == null) return;
+            displayName = c.displayName;
+        }
+
+        boolean canHide = !HudLayoutConfig.KEY_CUSTOM_PAUSE.equals(key);
+        HudLayoutConfig.ControlOverride ov = (hudConfig != null) ? hudConfig.get(key) : null;
+        float scale = (ov != null) ? HudLayoutConfig.clampControlScale(ov.scale) : 1.0f;
+        float opacity = (ov != null) ? HudLayoutConfig.clampOpacity(ov.opacity) : 1.0f;
+        boolean visible = !canHide || (ov == null) || ov.visible;
+
+        float normX;
+        float normY;
+        if (ov != null && ov.hasCustomPos()) {
+            normX = HudLayoutConfig.clampNormX(ov.normX);
+            normY = HudLayoutConfig.clampNormY(ov.normY);
+        } else if (viewW > 0 && viewH > 0) {
+            getControlCenter(key, editCenterTmp);
+            normX = HudLayoutConfig.clampNormX(editCenterTmp[0] / (float) viewW);
+            normY = HudLayoutConfig.clampNormY(editCenterTmp[1] / (float) viewH);
+        } else {
+            normX = 0.5f;
+            normY = 0.5f;
+        }
+
+        listener.onEditControlSelected(key, displayName, canHide, normX, normY, scale, opacity, visible);
+    }
+
+    /* =========================================================================
      * Multi-Touch & Smart Chord Sequencer Logic
      * ========================================================================= */
 
     @Override
     public boolean onTouchEvent(MotionEvent event) {
+        if (editMode) {
+            return onEditTouchEvent(event);
+        }
+        if (externalPaused) {
+            return false;
+        }
+
         int action = event.getActionMasked();
         int idx    = event.getActionIndex();
         int pid    = event.getPointerId(idx);
@@ -1295,16 +2175,25 @@ public class TouchGamepadOverlayView extends View {
                 boolean needsDraw = false;
                 TouchCtrl hit = findControlAt(x, y);
                 if (hit != null) {
+                    if (hit.id == ID_CUSTOM_PAUSE) {
+                        /* Dedicated Custom Pause trigger: invoke sidebar immediately, never push XInput */
+                        hit.pressed = false;
+                        OnCustomPauseListener listener = customPauseListener;
+                        if (listener != null) {
+                            listener.onCustomPauseRequested();
+                        }
+                        return true;
+                    }
                     onControlDown(hit);
                     pointerToCtrl.put(pid, hit);
                     needsDraw = true;
                 } else if (mode != MODE_COMBAT) {
-                    /* Menu / cutscene layouts: empty space does nothing */
-                } else if (stickPointerId == -1 && x < getWidth() * 0.44f) {
+                    /* Menu layout: empty space does nothing */
+                } else if (stickEffVisible && stickPointerId == -1 && isStickTouchZone(x, y)) {
                     stickPointerId = pid;
                     updateStick(x, y);
                     needsDraw = true;
-                } else if (cameraPointerId == -1 && x >= getWidth() * 0.44f) {
+                } else if (cameraPointerId == -1) {
                     cameraPointerId = pid;
                     lastCamX = x;
                     lastCamY = y;
@@ -1376,6 +2265,8 @@ public class TouchGamepadOverlayView extends View {
                 if (pid == cameraPointerId || action == MotionEvent.ACTION_CANCEL) {
                     cameraPointerId = -1;
                     uiHandler.removeCallbacks(camResetRunnable);
+                    camVelX = 0.0f;
+                    camVelY = 0.0f;
                     camRX = 0;
                     camRY = 0;
                 }
@@ -1395,16 +2286,27 @@ public class TouchGamepadOverlayView extends View {
         }
     }
 
+    private boolean isStickTouchZone(float x, float y) {
+        float dx = x - stickBaseX;
+        float dy = y - stickBaseY;
+        float directR = stickRadius * 1.25f;
+        if (dx * dx + dy * dy <= directR * directR) {
+            return true;
+        }
+        int w = viewW > 0 ? viewW : getWidth();
+        return stickBaseX < w * 0.5f && x < w * 0.44f;
+    }
+
     private void onControlDown(TouchCtrl c) {
         long now = SystemClock.uptimeMillis();
         c.pressed = true;
         c.pressedAtMs = now;
 
-        if (c.id == ID_MODE_CHIP) {
+        if (c.id == ID_MODE_CHIP || c.id == ID_CUSTOM_PAUSE) {
             return;
         }
-        if ((c.modes & M_COMBAT) == 0) {
-            /* Menu / cutscene buttons: guarantee the game's XInput poll sees quick taps */
+        if ((c.modes & M_COMBAT) == 0 || c.id == ID_PAUSE || c.id == ID_MENU) {
+            /* Menu, START & BACK utility buttons: guarantee the game's XInput poll sees quick taps */
             c.pulseHoldUntilMs = now + CHORD_MIN_PULSE_MS;
             scheduleNextChordTick(now);
             return;
@@ -1444,15 +2346,18 @@ public class TouchGamepadOverlayView extends View {
     private void onControlUp(TouchCtrl c) {
         long now = SystemClock.uptimeMillis();
         c.pressed = false;
+        if (c.id == ID_CUSTOM_PAUSE) {
+            return;
+        }
         if (c.id == ID_MODE_CHIP) {
             cycleManualMode();
             return;
         }
         onMenuTrackingRelease(c);
-        if ((c.modes & M_COMBAT) == 0) {
-            /* Menu buttons: the press was stretched to a minimum pulse. If the finger
-             * lifted before it ended, a release tick MUST be scheduled here, otherwise
-             * nothing pushes the "button up" state and the game sees it held. */
+        if ((c.modes & M_COMBAT) == 0 || c.id == ID_PAUSE || c.id == ID_MENU) {
+            /* Menu, START & BACK utility buttons: the press was stretched to a minimum pulse.
+             * If the finger lifted before it ended, a release tick MUST be scheduled here,
+             * otherwise nothing pushes the "button up" state and the game sees it held. */
             if (c.pulseHoldUntilMs <= now) {
                 c.pulseHoldUntilMs = 0L;
             }
@@ -1489,6 +2394,7 @@ public class TouchGamepadOverlayView extends View {
     }
 
     private void onChordTick() {
+        if (externalPaused || editMode) return;
         long now = SystemClock.uptimeMillis();
         boolean visualChanged = false;
 
@@ -1571,20 +2477,22 @@ public class TouchGamepadOverlayView extends View {
 
     /**
      * Exact polar hit-testing for curved stance wing paddles + nearest-center hit-testing
-     * for circular controls (eliminates accidental neighbor steals between adjacent buttons).
+     * for circular controls (skips hidden controls in gameplay mode).
      */
     private TouchCtrl findControlAt(float x, float y) {
         /* 0. Mode chip (pill hit area, slightly padded) */
-        float pad = chipRect.height() * 0.35f;
-        if (x >= chipRect.left - pad && x <= chipRect.right + pad
-                && y >= chipRect.top - pad && y <= chipRect.bottom + pad) {
-            TouchCtrl chip = findById(ID_MODE_CHIP);
-            if (chip != null) return chip;
+        TouchCtrl chip = findById(ID_MODE_CHIP);
+        if (chip != null && chip.effVisible && inMode(chip)) {
+            float pad = chipRect.height() * 0.35f;
+            if (x >= chipRect.left - pad && x <= chipRect.right + pad
+                    && y >= chipRect.top - pad && y <= chipRect.bottom + pad) {
+                return chip;
+            }
         }
 
         /* 1. Check curved stance wing paddles first via exact polar annulus coordinates */
         for (TouchCtrl c : controls) {
-            if (!c.isArcWing || !inMode(c)) continue;
+            if (!c.isArcWing || !c.effVisible || !inMode(c)) continue;
             float dx = x - c.arcOriginX;
             float dy = y - c.arcOriginY;
             float dist = (float) Math.hypot(dx, dy);
@@ -1601,7 +2509,7 @@ public class TouchGamepadOverlayView extends View {
         TouchCtrl best = null;
         float bestDistSq = Float.MAX_VALUE;
         for (TouchCtrl c : controls) {
-            if (c.isArcWing || !inMode(c) || c.id == ID_MODE_CHIP) continue;
+            if (c.isArcWing || !c.effVisible || !inMode(c) || c.id == ID_MODE_CHIP) continue;
             float dx = x - c.cx;
             float dy = y - c.cy;
             float hr = c.r * 1.15f;
@@ -1633,7 +2541,15 @@ public class TouchGamepadOverlayView extends View {
         stickKnobY = stickBaseY + dy;
     }
 
+    private void pushZeroXInput() {
+        try {
+            NativeEngineBridge.nativeUpdateXInput(0, 0, 0, 0, 0, 0, 0, false);
+        } catch (UnsatisfiedLinkError ignored) {
+        }
+    }
+
     private void pushXInput() {
+        if (editMode) return;
         long now = SystemClock.uptimeMillis();
         int stance = computeEffectiveStance(now);
         int mask = 0;
@@ -1651,19 +2567,26 @@ public class TouchGamepadOverlayView extends View {
             mask |= c.xinputMask;
         }
 
+        if (pulsedXInputMask != 0 && now < pulsedXInputUntilMs) {
+            mask |= pulsedXInputMask;
+        }
+
         lastSentStance = stance;
         int lt = (stance == STANCE_ANGEL || menuLt) ? 255 : 0;
         int rt = (stance == STANCE_DEMON || menuRt) ? 255 : 0;
 
-        boolean stickLive = (mode == MODE_COMBAT && stickRadius > 1.0f);
+        boolean stickLive = (mode == MODE_COMBAT && stickEffVisible && stickRadius > 1.0f);
         int lx = stickLive ? clampStick(Math.round(((stickKnobX - stickBaseX) / stickRadius) * 32767.0f)) : 0;
         int ly = stickLive ? clampStick(Math.round(((stickBaseY - stickKnobY) / stickRadius) * 32767.0f)) : 0;
 
-        NativeEngineBridge.nativeUpdateXInput(
-                mask,
-                lt, rt,
-                lx, ly, camRX, camRY,
-                false);
+        try {
+            NativeEngineBridge.nativeUpdateXInput(
+                    mask,
+                    lt, rt,
+                    lx, ly, camRX, camRY,
+                    false);
+        } catch (UnsatisfiedLinkError ignored) {
+        }
     }
 
     private static int clampStick(int v) {

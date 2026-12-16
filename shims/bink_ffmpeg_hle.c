@@ -68,12 +68,6 @@ static inline void bink_cond_wait(bink_cond_t *cv, bink_mutex_t *m) {
 }
 static inline void bink_cond_signal(bink_cond_t *cv)  { WakeConditionVariable(cv); }
 static inline void bink_cond_bcast(bink_cond_t *cv)   { WakeAllConditionVariable(cv); }
-static uint64_t bink_now_ns(void) {
-    LARGE_INTEGER f, q;
-    QueryPerformanceFrequency(&f);
-    QueryPerformanceCounter(&q);
-    return (uint64_t)((double)q.QuadPart * 1e9 / (double)f.QuadPart);
-}
 #else
 #include <pthread.h>
 typedef pthread_mutex_t bink_mutex_t;
@@ -90,12 +84,13 @@ static inline void bink_cond_wait(bink_cond_t *cv, bink_mutex_t *m) {
 }
 static inline void bink_cond_signal(bink_cond_t *cv)  { pthread_cond_signal(cv); }
 static inline void bink_cond_bcast(bink_cond_t *cv)   { pthread_cond_broadcast(cv); }
-static uint64_t bink_now_ns(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
-}
 #endif
+
+/* Pause-compensated monotonic nanoseconds: automatically freezes Bink pacing grid
+ * during engine pause and resumes in exact A/V sync with zero re-anchor jump. */
+static inline uint64_t bink_now_ns(void) {
+    return dmc_guest_mono_ns();
+}
 
 /* =========================================================================
  * Bink Instance Registry (maps 32-bit guest HBINK VA <-> host FFmpeg state)
@@ -448,7 +443,7 @@ static void bink_push_slot_audio_locked(bink_inst_t *inst, bink_qslot_t *slot) {
 }
 
 static void bink_flush_queued_audio_locked(bink_inst_t *inst) {
-    if (!inst || !inst->playback_started || inst->paused) return;
+    if (!inst || !inst->playback_started || inst->paused || dmc_engine_is_paused()) return;
     for (uint32_t k = 0; k < inst->q_count; ++k) {
         uint32_t idx = (inst->q_head + k) % BINK_QUEUE_CAP;
         if (!inst->q[idx].pcm_pushed && inst->q[idx].pcm_frames > 0u) {
@@ -1133,6 +1128,8 @@ static void bink_RegisterFrameBuffers(CPU *c) {
 
 static void bink_DoFrame(CPU *c) {
     /* S32 __stdcall BinkDoFrame(HBINK bink) -> 1 arg; returns 0 if decoded, 1 if skipped */
+    /* Park strictly OUTSIDE g_bink_mtx and inst->q_mtx so UI queries never block! */
+    dmc_engine_pause_safepoint();
     uint32_t bva = hle_arg(c, 1);
     bink_ensure_init();
     bink_lock(&g_bink_mtx);
@@ -1226,6 +1223,8 @@ static void bink_NextFrame(CPU *c) {
 
 static void bink_Wait(CPU *c) {
     /* S32 __stdcall BinkWait(HBINK bink) -> 1 arg; 1 = wait, 0 = ready for next frame */
+    /* Park strictly OUTSIDE g_bink_mtx so UI queries never block! */
+    dmc_engine_pause_safepoint();
     uint32_t bva = hle_arg(c, 1);
     uint32_t wait = 0u;
     bink_ensure_init();

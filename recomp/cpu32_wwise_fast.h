@@ -191,12 +191,39 @@ WF_ALWAYS_INLINE double wf_rdi64(const uint8_t * restrict gm, uint32_t a) { int6
 
 WF_ALWAYS_INLINE void wf_wrf32(uint8_t * restrict gm, uint32_t a, double v) { float   f = (float)v;           memcpy(gm + (size_t)a, &f, 4); }
 WF_ALWAYS_INLINE void wf_wrf64(uint8_t * restrict gm, uint32_t a, double v) {                                 memcpy(gm + (size_t)a, &v, 8); }
-WF_ALWAYS_INLINE void wf_wri16(uint8_t * restrict gm, uint32_t a, double v) { int16_t i = (int16_t)nearbyint(v); memcpy(gm + (size_t)a, &i, 2); }
-WF_ALWAYS_INLINE void wf_wri32(uint8_t * restrict gm, uint32_t a, double v) { int32_t i = (int32_t)nearbyint(v); memcpy(gm + (size_t)a, &i, 4); }
-WF_ALWAYS_INLINE void wf_wri64(uint8_t * restrict gm, uint32_t a, double v) { int64_t i = (int64_t)nearbyint(v); memcpy(gm + (size_t)a, &i, 8); }
-WF_ALWAYS_INLINE void wf_wri16_trunc(uint8_t * restrict gm, uint32_t a, double v) { int16_t i = (int16_t)v; memcpy(gm + (size_t)a, &i, 2); }
-WF_ALWAYS_INLINE void wf_wri32_trunc(uint8_t * restrict gm, uint32_t a, double v) { int32_t i = (int32_t)v; memcpy(gm + (size_t)a, &i, 4); }
-WF_ALWAYS_INLINE void wf_wri64_trunc(uint8_t * restrict gm, uint32_t a, double v) { int64_t i = (int64_t)v; memcpy(gm + (size_t)a, &i, 8); }
+WF_ALWAYS_INLINE void wf_wri16_cw(uint8_t * restrict gm, uint16_t cw, uint32_t a, double v) {
+    double r = fpu_round_cw(cw, v);
+    int16_t i = (r >= -32768.0 && r <= 32767.0) ? (int16_t)r : INT16_MIN;
+    memcpy(gm + (size_t)a, &i, 2);
+}
+WF_ALWAYS_INLINE void wf_wri32_cw(uint8_t * restrict gm, uint16_t cw, uint32_t a, double v) {
+    double r = fpu_round_cw(cw, v);
+    int32_t i = (r >= -2147483648.0 && r <= 2147483647.0) ? (int32_t)r : INT32_MIN;
+    memcpy(gm + (size_t)a, &i, 4);
+}
+WF_ALWAYS_INLINE void wf_wri64_cw(uint8_t * restrict gm, uint16_t cw, uint32_t a, double v) {
+    double r = fpu_round_cw(cw, v);
+    int64_t i = (r >= -9223372036854775808.0 && r < 9223372036854775808.0) ? (int64_t)r : INT64_MIN;
+    memcpy(gm + (size_t)a, &i, 8);
+}
+#define wf_wri16(gm, a, v) wf_wri16_cw((gm), _c_orig->fpu_cw, (a), (v))
+#define wf_wri32(gm, a, v) wf_wri32_cw((gm), _c_orig->fpu_cw, (a), (v))
+#define wf_wri64(gm, a, v) wf_wri64_cw((gm), _c_orig->fpu_cw, (a), (v))
+WF_ALWAYS_INLINE void wf_wri16_trunc(uint8_t * restrict gm, uint32_t a, double v) {
+    double r = trunc(v);
+    int16_t i = (r >= -32768.0 && r <= 32767.0) ? (int16_t)r : INT16_MIN;
+    memcpy(gm + (size_t)a, &i, 2);
+}
+WF_ALWAYS_INLINE void wf_wri32_trunc(uint8_t * restrict gm, uint32_t a, double v) {
+    double r = trunc(v);
+    int32_t i = (r >= -2147483648.0 && r <= 2147483647.0) ? (int32_t)r : INT32_MIN;
+    memcpy(gm + (size_t)a, &i, 4);
+}
+WF_ALWAYS_INLINE void wf_wri64_trunc(uint8_t * restrict gm, uint32_t a, double v) {
+    double r = trunc(v);
+    int64_t i = (r >= -9223372036854775808.0 && r < 9223372036854775808.0) ? (int64_t)r : INT64_MIN;
+    memcpy(gm + (size_t)a, &i, 8);
+}
 
 /* ---- Stack helpers (take FastGpr * restrict so GPR-only & XMM functions share them) ---- */
 WF_ALWAYS_INLINE void     wf_push32(FastGpr * restrict c, uint8_t * restrict gm, uint32_t v) { c->esp -= 4u; wf_wr32(gm, c->esp, v); }

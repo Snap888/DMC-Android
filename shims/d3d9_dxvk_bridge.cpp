@@ -1585,24 +1585,33 @@ static void sc_Present(CPU* c) {
 #ifdef __ANDROID__
     if (g_d3d.surface_paused.load(std::memory_order_acquire) != 0) {
         usleep(16000);
+        dmc_engine_pause_safepoint();
         hle_ret_stdcall(c, 6, static_cast<uint32_t>(D3D_OK));
         return;
     }
-    std::lock_guard<std::timed_mutex> plk(g_d3d.present_mutex);
-    if (g_d3d.surface_paused.load(std::memory_order_acquire) != 0 || !g_d3d.native_window) {
+    HRESULT hr = D3D_OK;
+    bool did_present = false;
+    {
+        std::lock_guard<std::timed_mutex> plk(g_d3d.present_mutex);
+        if (g_d3d.surface_paused.load(std::memory_order_acquire) == 0 && g_d3d.native_window != nullptr) {
+            retain_android_window_locked(g_d3d.native_window);
+            HWND hw = (g_d3d.native_window != g_d3d.device_window)
+                      ? reinterpret_cast<HWND>(g_d3d.native_window)
+                      : nullptr;
+            (void)dst_w;
+            (void)dr;
+            hr = sc->Present(
+                sr ? reinterpret_cast<const RECT*>(guest_ptr(sr)) : nullptr,
+                nullptr,
+                hw, nullptr, fl);
+            did_present = true;
+        }
+    }
+    if (!did_present) {
+        dmc_engine_pause_safepoint();
         hle_ret_stdcall(c, 6, static_cast<uint32_t>(D3D_OK));
         return;
     }
-    retain_android_window_locked(g_d3d.native_window);
-    HWND hw = (g_d3d.native_window != g_d3d.device_window)
-              ? reinterpret_cast<HWND>(g_d3d.native_window)
-              : nullptr;
-    (void)dst_w;
-    (void)dr;
-    HRESULT hr = sc->Present(
-        sr ? reinterpret_cast<const RECT*>(guest_ptr(sr)) : nullptr,
-        nullptr,
-        hw, nullptr, fl);
 #else
     HWND hw = dst_w ? get_native_hwnd(dst_w) : nullptr;
     HRESULT hr = sc->Present(
@@ -1611,6 +1620,10 @@ static void sc_Present(CPU* c) {
         hw, nullptr, fl);
 #endif
     g_d3d.stats.present_count++;
+    /* Park RenderingThread strictly AFTER native Present() completes and
+     * present_mutex is released so the frozen frame remains live on screen
+     * with zero Vulkan fence timeouts or surfaceDestroyed ANR. */
+    dmc_engine_pause_safepoint();
     hle_ret_stdcall(c, 6, static_cast<uint32_t>(hr));
 }
 static void sc_GetFrontBufferData(CPU* c) {
@@ -2562,6 +2575,7 @@ static void dev_Present(CPU* c) {
 #ifdef __ANDROID__
     if (g_d3d.surface_paused.load(std::memory_order_acquire) != 0) {
         usleep(16000);
+        dmc_engine_pause_safepoint();
         hle_ret_stdcall(c, 5, static_cast<uint32_t>(D3D_OK));
         return;
     }
@@ -2614,6 +2628,11 @@ static void dev_Present(CPU* c) {
             longjmp(tctx->eh_frame_top->jb, 9);
         }
     }
+    /* Park RenderingThread strictly AFTER native Present() completes and
+     * present_mutex is released so the last rendered frame stays frozen live on
+     * ANativeWindow, DXVK GPU queues stay idle with 0 fence timeouts, and
+     * surfaceDestroyed() can immediately acquire present_mutex with 0 ANR. */
+    dmc_engine_pause_safepoint();
     hle_ret_stdcall(c, 5, static_cast<uint32_t>(hr));
 }
 static void dev_GetBackBuffer(CPU* c) {

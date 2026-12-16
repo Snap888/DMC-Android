@@ -467,42 +467,8 @@ static k32_mutex_t   g_k32_cslock;
 static k32_mutex_t   g_k32_slist_lock;
 
 #if !defined(_WIN32) && defined(__aarch64__)
-/* Direct EL0 ARM64 architectural timer (cntvct_el0 / cntfrq_el0) for QPC/QPF,
- * GetTickCount, wait accounting, and adaptive Sleep(0) backoff.
- * Eliminates __kernel_clock_gettime vDSO/syscall overhead in UE3's render loop.
- * Uses ISB before MRS cntvct_el0 (matching Linux arm64 vDSO) to guarantee strict
- * monotonicity across speculative out-of-order execution. */
-static uint64_t g_k32_arm64_freq    = 0ULL; /* 0 = uninit, 1 = fallback, >=1000 = Hz */
-static uint64_t g_k32_arm64_ns_mult = 0ULL; /* ((1e9 << 32) / freq) */
-static uint64_t g_k32_arm64_ms_mult = 0ULL; /* ((1e3 << 40) / freq) */
-
-static __attribute__((noinline)) void k32_arm64_timer_init(void) {
-    uint64_t f = 0ULL;
-    __asm__ __volatile__("mrs %0, cntfrq_el0" : "=r"(f));
-    if (f >= 1000ULL) {
-        g_k32_arm64_ns_mult = (uint64_t)(((((__uint128_t)1000000000ULL) << 32) + (f >> 1)) / f);
-        g_k32_arm64_ms_mult = (uint64_t)(((((__uint128_t)1000ULL) << 40) + (f >> 1)) / f);
-        __atomic_store_n(&g_k32_arm64_freq, f, __ATOMIC_RELEASE);
-    } else {
-        __atomic_store_n(&g_k32_arm64_freq, 1ULL, __ATOMIC_RELEASE);
-    }
-}
-
-static __attribute__((noinline)) uint64_t k32_arm64_clock_mono_ns_slow(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
-}
-
-static inline uint64_t k32_arm64_freq(void) {
-    uint64_t f = __atomic_load_n(&g_k32_arm64_freq, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(f == 0ULL, 0)) {
-        k32_arm64_timer_init();
-        f = __atomic_load_n(&g_k32_arm64_freq, __ATOMIC_ACQUIRE);
-    }
-    return f;
-}
-
+/* Direct EL0 ARM64 architectural counter read (cntvct_el0) matching Linux arm64 vDSO
+ * ISB barrier; frequency/multipliers and pause offset live in g_dmc_pause_state. */
 static inline uint64_t k32_arm64_cntvct(void) {
     uint64_t v;
     __asm__ __volatile__("isb\n\tmrs %0, cntvct_el0" : "=r"(v));
@@ -513,14 +479,21 @@ static inline uint64_t k32_arm64_cntvct(void) {
 #if !defined(_WIN32) || defined(DMC_USE_POSIX_SYNC)
 static inline uint64_t k32_mono_ns(void) {
 #if !defined(_WIN32) && defined(__aarch64__)
-    if (__builtin_expect(k32_arm64_freq() > 1ULL, 1)) {
-        return (uint64_t)(((__uint128_t)k32_arm64_cntvct() * g_k32_arm64_ns_mult) >> 32);
+    uint32_t s1 = __atomic_load_n(&g_dmc_pause_state.seq, __ATOMIC_ACQUIRE);
+    uint64_t freq = __atomic_load_n(&g_dmc_pause_state.qpc_freq, __ATOMIC_ACQUIRE);
+    int paused = __atomic_load_n(&g_dmc_pause_state.paused, __ATOMIC_RELAXED);
+    if (__builtin_expect(freq > 1ULL && paused == 0 && (s1 & 1u) == 0u, 1)) {
+        uint64_t accum = __atomic_load_n(&g_dmc_pause_state.accum_ticks, __ATOMIC_RELAXED);
+        uint64_t raw = k32_arm64_cntvct();
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__builtin_expect(__atomic_load_n(&g_dmc_pause_state.seq, __ATOMIC_ACQUIRE) == s1, 1)) {
+            uint64_t ticks = (raw >= accum) ? (raw - accum) : 0ULL;
+            return (uint64_t)(((__uint128_t)ticks * g_dmc_pause_state.ns_mult) >> 32);
+        }
     }
-    return k32_arm64_clock_mono_ns_slow();
+    return dmc_guest_mono_ns();
 #else
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+    return dmc_guest_mono_ns();
 #endif
 }
 #endif
@@ -532,9 +505,7 @@ static void k32_tables_init(void) {
     k32_lock_init(&g_k32_slist_lock);
     memset(g_k32_handles, 0, sizeof(g_k32_handles));
     memset(g_k32_cs, 0, sizeof(g_k32_cs));
-#if !defined(_WIN32) && defined(__aarch64__)
-    k32_arm64_timer_init();
-#endif
+    dmc_timer_init_once();
 #ifdef DMC_USE_POSIX_SYNC
     for (uint32_t i = 0u; i < MAX_K32_HANDLES; ++i) {
         pthread_cond_init(&g_k32_slot_cv[i], NULL);
@@ -1378,6 +1349,8 @@ static uint32_t wait_multiple_impl(uint32_t cnt, const uint32_t *handles, int wa
                                    uint32_t ms, int alertable, uint32_t my_tid) {
     if (cnt == 0u || !handles) return 0xFFFFFFFFu; /* WAIT_FAILED */
     if (cnt > 64u) cnt = 64u;
+    /* Park cleanly outside g_k32_sync_mu before entering any WaitFor*Object(s) */
+    dmc_engine_pause_safepoint();
 #ifndef DMC_USE_POSIX_SYNC
     (void)my_tid;
     HANDLE raw[64];
@@ -1389,10 +1362,11 @@ static uint32_t wait_multiple_impl(uint32_t cnt, const uint32_t *handles, int wa
         }
         raw[i] = s->win_handle;
     }
-    if (cnt == 1u) {
-        return (uint32_t)WaitForSingleObjectEx(raw[0], ms, alertable != 0);
-    }
-    return (uint32_t)WaitForMultipleObjectsEx(cnt, raw, wait_all != 0, ms, alertable != 0);
+    uint32_t result = (cnt == 1u)
+        ? (uint32_t)WaitForSingleObjectEx(raw[0], ms, alertable != 0)
+        : (uint32_t)WaitForMultipleObjectsEx(cnt, raw, wait_all != 0, ms, alertable != 0);
+    dmc_engine_pause_safepoint();
+    return result;
 #else
     (void)alertable;
     if (!my_tid) my_tid = 1u;
@@ -1469,6 +1443,8 @@ static uint32_t wait_multiple_impl(uint32_t cnt, const uint32_t *handles, int wa
     if (is_wmo) g_k32_wmo_waiters--;
     else        g_k32_slot_waiters[wait_idx]--;
     pthread_mutex_unlock(&g_k32_sync_mu);
+    /* Park cleanly strictly OUTSIDE g_k32_sync_mu after waking/timing out */
+    dmc_engine_pause_safepoint();
     return result;
 #endif
 }
@@ -1522,6 +1498,7 @@ static void k32_yield_adaptive(void) {
 #endif
 
 static void k32_SwitchToThread(CPU *c) {
+    dmc_engine_pause_safepoint();
 #ifndef DMC_USE_POSIX_SYNC
     hle_ret_stdcall(c, 0, SwitchToThread() ? 1u : 0u);
 #else
@@ -2140,53 +2117,51 @@ static void k32_EncodePointer(CPU *c)       { hle_ret_stdcall(c, 1, hle_arg(c, 1
 #if !defined(_WIN32) && defined(__aarch64__)
 static __attribute__((noinline)) void k32_QPC_slow(CPU *c) {
     uint32_t out = hle_arg(c, 1);
-    uint64_t v = (k32_arm64_freq() > 1ULL) ? k32_arm64_cntvct() : k32_arm64_clock_mono_ns_slow();
+    dmc_engine_pause_safepoint();
+    uint64_t v = dmc_guest_qpc_ticks();
     if (out) wr64(out, v);
     hle_ret_stdcall(c, 1, 1u);
 }
 static __attribute__((noinline)) void k32_QPF_slow(CPU *c) {
     uint32_t out = hle_arg(c, 1);
-    uint64_t f = k32_arm64_freq();
-    if (out) wr64(out, (f > 1ULL) ? f : 1000000000ULL);
+    uint64_t f = dmc_guest_qpc_freq();
+    if (out) wr64(out, f);
     hle_ret_stdcall(c, 1, 1u);
 }
 static __attribute__((noinline)) void k32_GetTickCount_slow(CPU *c) {
-    uint32_t ms;
-    if (k32_arm64_freq() > 1ULL) {
-        ms = (uint32_t)(((__uint128_t)k32_arm64_cntvct() * g_k32_arm64_ms_mult) >> 40);
-    } else {
-        ms = (uint32_t)(k32_arm64_clock_mono_ns_slow() / 1000000ULL);
-    }
-    hle_ret_stdcall(c, 0, ms);
+    hle_ret_stdcall(c, 0, dmc_guest_tick_ms());
 }
 #endif
 
 static void k32_QPC(CPU *c) {
 #if !defined(_WIN32) && defined(__aarch64__)
-    if (__builtin_expect(__atomic_load_n(&g_k32_arm64_freq, __ATOMIC_RELAXED) > 1ULL, 1)) {
-        uint32_t out = hle_arg(c, 1);
-        uint64_t v = k32_arm64_cntvct();
-        if (out) wr64(out, v);
-        hle_ret_stdcall(c, 1, 1u);
-        return;
+    uint32_t s1 = __atomic_load_n(&g_dmc_pause_state.seq, __ATOMIC_ACQUIRE);
+    uint64_t freq = __atomic_load_n(&g_dmc_pause_state.qpc_freq, __ATOMIC_ACQUIRE);
+    int paused = __atomic_load_n(&g_dmc_pause_state.paused, __ATOMIC_RELAXED);
+    if (__builtin_expect(freq > 1ULL && paused == 0 && (s1 & 1u) == 0u, 1)) {
+        uint64_t accum = __atomic_load_n(&g_dmc_pause_state.accum_ticks, __ATOMIC_RELAXED);
+        uint64_t raw = k32_arm64_cntvct();
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__builtin_expect(__atomic_load_n(&g_dmc_pause_state.seq, __ATOMIC_ACQUIRE) == s1, 1)) {
+            uint32_t out = hle_arg(c, 1);
+            uint64_t v = (raw >= accum) ? (raw - accum) : 0ULL;
+            if (out) wr64(out, v);
+            hle_ret_stdcall(c, 1, 1u);
+            return;
+        }
     }
     k32_QPC_slow(c);
 #else
     uint32_t out = hle_arg(c, 1);
-    uint64_t v = 0;
-#ifdef _WIN32
-    LARGE_INTEGER li; QueryPerformanceCounter(&li); v = (uint64_t)li.QuadPart;
-#else
-    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
-    v = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
-#endif
+    dmc_engine_pause_safepoint();
+    uint64_t v = dmc_guest_qpc_ticks();
     if (out) wr64(out, v);
     hle_ret_stdcall(c, 1, 1u);
 #endif
 }
 static void k32_QPF(CPU *c) {
 #if !defined(_WIN32) && defined(__aarch64__)
-    uint64_t f = __atomic_load_n(&g_k32_arm64_freq, __ATOMIC_RELAXED);
+    uint64_t f = __atomic_load_n(&g_dmc_pause_state.qpc_freq, __ATOMIC_ACQUIRE);
     if (__builtin_expect(f > 1ULL, 1)) {
         uint32_t out = hle_arg(c, 1);
         if (out) wr64(out, f);
@@ -2196,27 +2171,30 @@ static void k32_QPF(CPU *c) {
     k32_QPF_slow(c);
 #else
     uint32_t out = hle_arg(c, 1);
-    uint64_t v = 1000000000ULL;
-#ifdef _WIN32
-    LARGE_INTEGER li; QueryPerformanceFrequency(&li); v = (uint64_t)li.QuadPart;
-#endif
+    uint64_t v = dmc_guest_qpc_freq();
     if (out) wr64(out, v);
     hle_ret_stdcall(c, 1, 1u);
 #endif
 }
 static void k32_GetTickCount(CPU *c) {
-#ifdef _WIN32
-    hle_ret_stdcall(c, 0, (uint32_t)GetTickCount());
-#elif defined(__aarch64__)
-    if (__builtin_expect(__atomic_load_n(&g_k32_arm64_freq, __ATOMIC_ACQUIRE) > 1ULL, 1)) {
-        uint32_t ms = (uint32_t)(((__uint128_t)k32_arm64_cntvct() * g_k32_arm64_ms_mult) >> 40);
-        hle_ret_stdcall(c, 0, ms);
-        return;
+#if !defined(_WIN32) && defined(__aarch64__)
+    uint32_t s1 = __atomic_load_n(&g_dmc_pause_state.seq, __ATOMIC_ACQUIRE);
+    uint64_t freq = __atomic_load_n(&g_dmc_pause_state.qpc_freq, __ATOMIC_ACQUIRE);
+    int paused = __atomic_load_n(&g_dmc_pause_state.paused, __ATOMIC_RELAXED);
+    if (__builtin_expect(freq > 1ULL && paused == 0 && (s1 & 1u) == 0u, 1)) {
+        uint64_t accum = __atomic_load_n(&g_dmc_pause_state.accum_ticks, __ATOMIC_RELAXED);
+        uint64_t raw = k32_arm64_cntvct();
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__builtin_expect(__atomic_load_n(&g_dmc_pause_state.seq, __ATOMIC_ACQUIRE) == s1, 1)) {
+            uint64_t ticks = (raw >= accum) ? (raw - accum) : 0ULL;
+            uint32_t ms = (uint32_t)(((__uint128_t)ticks * g_dmc_pause_state.ms_mult) >> 40);
+            hle_ret_stdcall(c, 0, ms);
+            return;
+        }
     }
     k32_GetTickCount_slow(c);
 #else
-    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
-    hle_ret_stdcall(c, 0, (uint32_t)(ts.tv_sec * 1000ULL + ts.tv_nsec / 1000000ULL));
+    hle_ret_stdcall(c, 0, dmc_guest_tick_ms());
 #endif
 }
 static void k32_GetSystemTimeAsFileTime(CPU *c) {
@@ -2254,20 +2232,24 @@ static void k32_GetTimeZoneInformation(CPU *c) {
 }
 static void k32_Sleep(CPU *c) {
     uint32_t ms = hle_arg(c, 1);
+    dmc_engine_pause_safepoint();
 #ifdef _WIN32
     Sleep(ms > 50u ? 50u : ms);
 #else
     if (ms == 0u) k32_yield_adaptive(); else usleep((ms > 50u ? 50u : ms) * 1000u);
 #endif
+    dmc_engine_pause_safepoint();
     hle_ret_stdcall(c, 1, 0u);
 }
 static void k32_SleepEx(CPU *c) {
     uint32_t ms = hle_arg(c, 1);
+    dmc_engine_pause_safepoint();
 #ifdef _WIN32
     Sleep(ms > 50u ? 50u : ms);
 #else
     if (ms == 0u) k32_yield_adaptive(); else usleep((ms > 50u ? 50u : ms) * 1000u);
 #endif
+    dmc_engine_pause_safepoint();
     hle_ret_stdcall(c, 2, 0u);
 }
 

@@ -56,4 +56,74 @@
     <string name="dlc_bone">Bone Pack</string>
     <string name="dlc_samurai">Samurai Pack</string>
     <string name="dlc_gold">Gold Pack</string>
+
+    <!-- In-Game Pause Sidebar & Live HUD Editor -->
+    <string name="pause_eyebrow">DEVIL MAY CRY</string>
+    <string name="pause_title">GAME PAUSED</string>
+    <string name="pause_status_frozen">● ENGINE PAUSED</string>
+    <string name="pause_btn_resume">▶  RESUME GAME</string>
+
+    <string name="pause_tab_hud">HUD &amp; Controls</string>
+    <string name="pause_tab_options">Camera &amp; Opt</string>
+    <string name="pause_tab_game">Game</string>
+
+    <string name="pause_btn_customize">Customize Controls On Screen</string>
+    <string name="pause_btn_customize_sub">Drag, resize, opacity &amp; snap over live frame</string>
+    <string name="pause_btn_customize_badge">EDIT ›</string>
+    <string name="pause_label_edit_layout">Layout To Customize</string>
+    <string name="pause_layout_combat">Combat HUD</string>
+    <string name="pause_layout_menu">Menu HUD</string>
+    <string name="pause_label_global_scale">Global HUD Scale</string>
+    <string name="pause_label_global_opacity">Global HUD Opacity</string>
+    <string name="pause_percent_fmt">%1$d%%</string>
+    <string name="pause_btn_reset_all">Reset All Controls</string>
+    <string name="pause_reset_all_confirm_msg">Reset all Combat &amp; Menu control positions, sizes, opacity &amp; visibility to default?</string>
+    <string name="pause_btn_confirm_reset">Confirm Reset</string>
+    <string name="pause_btn_cancel">Cancel</string>
+
+    <string name="pause_opt_combo_title">1-Tap Angel/Demon Combo Flow</string>
+    <string name="pause_opt_combo_sub">Auto-chain Heavy, Evade &amp; Boost after stance attacks</string>
+    <string name="pause_opt_hud_mode">HUD Mode Override</string>
+    <string name="pause_mode_auto">Auto</string>
+    <string name="pause_mode_combat">Combat</string>
+    <string name="pause_mode_menu">Menu</string>
+    <string name="pause_opt_touch_vis">Touch HUD Visibility</string>
+    <string name="pause_vis_auto">Auto</string>
+    <string name="pause_vis_show">Always Show</string>
+    <string name="pause_vis_hide">Always Hide</string>
+    <string name="pause_opt_show_fps">Show FPS Counter</string>
+    <string name="pause_opt_show_fps_sub">Live frame rate &amp; frametime pill at top-right</string>
+
+    <string name="pause_game_section">QUICK GAME ACTIONS</string>
+    <string name="pause_btn_game_start">Game Pause Menu (START)</string>
+    <string name="pause_btn_game_start_sub">Unpause and open DmC\'s built-in pause or skip cutscene</string>
+    <string name="pause_btn_game_back">Move List / Select (BACK)</string>
+    <string name="pause_btn_game_back_sub">Unpause and open Skills, Move List &amp; Mission Info</string>
+    <string name="pause_btn_exit_launcher">Back to Launcher</string>
+    <string name="pause_exit_confirm_title">Return to Portrait Launcher?</string>
+    <string name="pause_exit_confirm_msg">Current gameplay session will end and unsaved progress will be lost.</string>
+    <string name="pause_btn_confirm_exit">Exit to Launcher</string>
+
+    <!-- Full-Screen Interactive HUD Edit Inspector -->
+    <string name="edit_prompt_select">Tap any control to select &amp; drag</string>
+    <string name="edit_selected_fmt">%1$s  (%2$d%%, %3$d%%)</string>
+    <string name="edit_dock_left">◀ Left</string>
+    <string name="edit_dock_right">Right ▶</string>
+    <string name="edit_dock_bottom">▼ Bottom</string>
+    <string name="edit_dock_top">▲ Top</string>
+    <string name="edit_layout_combat">Combat</string>
+    <string name="edit_layout_menu">Menu</string>
+    <string name="edit_snap_grid">Snap Grid</string>
+    <string name="edit_visible_on">Visible: ON</string>
+    <string name="edit_visible_off">Visible: OFF</string>
+    <string name="edit_visible_locked">Locked ON</string>
+    <string name="edit_label_size">Size</string>
+    <string name="edit_label_opacity">Opacity</string>
+    <string name="edit_btn_reset_btn">Reset Btn</string>
+    <string name="edit_btn_reset_layout">Reset All</string>
+    <string name="edit_btn_cancel">Cancel</string>
+    <string name="edit_btn_save">Save</string>
+    <string name="pause_toast_saved">HUD layout saved &amp; applied</string>
+    <string name="pause_toast_reverted">Draft edits discarded</string>
+    <string name="pause_toast_reset_all">All HUD controls reset to default</string>
 </resources>

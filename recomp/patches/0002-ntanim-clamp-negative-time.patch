@@ -1,0 +1,5 @@
+--- a/recomp/exe/recomp_exe_0000.c
++++ b/recomp/exe/recomp_exe_0000.c
+@@ -1541,0 +1542,2 @@
++    /* Defensive guard: clamp negative/NaN anim time to 0.0f so Loop 2 never reads time_table[-1] OOB */
++    { float _t_in = rdss((c->ebp + 0x0000000Cu)); if (!(_t_in >= 0.0f)) wrss((c->ebp + 0x0000000Cu), 0.0f); }

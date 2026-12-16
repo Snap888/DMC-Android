@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<selector xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:state_pressed="true">
+        <shape android:shape="rectangle">
+            <gradient
+                android:angle="270"
+                android:startColor="#FF11557A"
+                android:endColor="#FF0C3E5B" />
+            <corners android:radius="10dp" />
+            <stroke android:width="1.5dp" android:color="#FF8CEBFF" />
+        </shape>
+    </item>
+    <item>
+        <layer-list>
+            <item>
+                <shape android:shape="rectangle">
+                    <gradient
+                        android:angle="270"
+                        android:startColor="#FF2299C9"
+                        android:centerColor="#FF1776A3"
+                        android:endColor="#FF0F557B" />
+                    <corners android:radius="10dp" />
+                    <stroke android:width="1.5dp" android:color="#CC6EE5FF" />
+                </shape>
+            </item>
+            <!-- Crisp top specular highlight rim for tactile button depth -->
+            <item android:left="10dp" android:right="10dp" android:top="1.5dp" android:height="1dp" android:gravity="top">
+                <shape android:shape="rectangle">
+                    <solid android:color="#77D8F8FF" />
+                    <corners android:radius="1dp" />
+                </shape>
+            </item>
+        </layer-list>
+    </item>
+</selector>

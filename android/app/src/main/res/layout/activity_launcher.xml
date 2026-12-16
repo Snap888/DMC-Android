@@ -625,4 +625,7 @@
         android:typeface="monospace"
         android:visibility="gone" />
 
+    <!-- Layer 5: DmC-Themed Translucent In-Game Custom Pause Sidebar & Live HUD Editor -->
+    <include layout="@layout/view_custom_pause_menu" />
+
 </FrameLayout>

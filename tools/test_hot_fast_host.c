@@ -136,6 +136,10 @@ extern void orig_L_00766BA0(CPU *c);
 extern void fast_L_00766BA0(CPU *c);
 extern void orig_L_004076F0(CPU *c);
 extern void fast_L_004076F0(CPU *c);
+extern void orig_L_00406160(CPU *c);
+extern void fast_L_00406160(CPU *c);
+extern void orig_L_00402380(CPU *c);
+extern void fast_L_00402380(CPU *c);
 extern void orig_L_00A30850(CPU *c);
 extern void fast_L_00A30850(CPU *c);
 
@@ -822,6 +826,202 @@ static void test_suite5_ue3_math(void) {
            ITERS_M, ms_m_orig, ms_m_fast, ms_m_orig / (ms_m_fast > 0.001 ? ms_m_fast : 0.001));
 }
 
+/* =========================================================================
+ * Suite 6: x87 fpu_cw Rounding Modes + Mission 7 NTAnim OOB Regression
+ *   6a. Verify wri16/32/64, hf_wri16/32/64, and *_trunc obey all 4 x87 RC
+ *       modes (00=nearest-even, 01=floor, 10=ceil, 11=trunc) & NaN/OOR bounds.
+ *   6b. Verify live L_00406160 (orig vs fast) fldcw|0xC00 + fistp truncation.
+ *   6c. Verify live L_00402380 (orig vs fast) on synthetic multi-section 0x1234
+ *       NTAnim with poisoned time_table[-1] for t = 0, +0.25, -0.30, -1e-6, NaN.
+ * ========================================================================= */
+static void test_suite6_fpu_cw_and_ntanim_regression(void) {
+    printf("--- Suite 6: x87 fpu_cw rounding & Mission 7 L_00402380 regression ---\n");
+    const uint32_t SCR = 0x040F8000u;
+    CPU cpu;
+    memset(&cpu, 0, sizeof(cpu));
+    CPU *c = &cpu;
+    CPU *_c_orig = &cpu;
+    uint8_t *gm = g_guest_mem;
+
+    /* 6a. All 4 x87 rounding control modes on 0.65, 1.70, 2.5, -0.65, -1.70 */
+    struct { uint16_t cw; double v; int64_t want; } cases[] = {
+        { 0x0000u,  0.65,  1 }, { 0x027Fu,  0.65,  1 }, { 0x027Fu,  2.5,  2 }, { 0x027Fu,  3.5,  4 },
+        { 0x067Fu,  0.65,  0 }, { 0x067Fu,  1.70,  1 }, { 0x067Fu, -0.65, -1 }, { 0x067Fu, -1.70, -2 },
+        { 0x0A7Fu,  0.65,  1 }, { 0x0A7Fu,  1.10,  2 }, { 0x0A7Fu, -0.65,  0 }, { 0x0A7Fu, -1.70, -1 },
+        { 0x0E7Fu,  0.65,  0 }, { 0x0E7Fu,  1.70,  1 }, { 0x0E7Fu, -0.65,  0 }, { 0x0E7Fu, -1.70, -1 },
+        { 0x0E7Fu, 3000000000.9, 3000000000LL },
+    };
+    int bad_rc = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        c->fpu_cw = cases[i].cw;
+        wri64(SCR, cases[i].v);
+        int64_t g1 = 0; memcpy(&g1, gm + SCR, 8);
+        hf_wri64(gm, SCR + 8u, cases[i].v);
+        int64_t g2 = 0; memcpy(&g2, gm + SCR + 8u, 8);
+        if (g1 != cases[i].want || g2 != cases[i].want) bad_rc++;
+
+        if (cases[i].want >= INT32_MIN && cases[i].want <= INT32_MAX) {
+            wri32(SCR + 16u, cases[i].v);
+            int32_t g3 = 0; memcpy(&g3, gm + SCR + 16u, 4);
+            hf_wri32(gm, SCR + 20u, cases[i].v);
+            int32_t g4 = 0; memcpy(&g4, gm + SCR + 20u, 4);
+            if ((int64_t)g3 != cases[i].want || (int64_t)g4 != cases[i].want) bad_rc++;
+        }
+        if (cases[i].want >= INT16_MIN && cases[i].want <= INT16_MAX) {
+            wri16(SCR + 24u, cases[i].v);
+            int16_t g5 = 0; memcpy(&g5, gm + SCR + 24u, 2);
+            hf_wri16(gm, SCR + 26u, cases[i].v);
+            int16_t g6 = 0; memcpy(&g6, gm + SCR + 26u, 2);
+            if ((int64_t)g5 != cases[i].want || (int64_t)g6 != cases[i].want) bad_rc++;
+        }
+    }
+    CHECK(bad_rc == 0, "wri16/32/64 & hf_wri16/32/64 obey all 4 x87 fpu_cw RC modes (bad=%d)", bad_rc);
+
+    /* NaN & OOR -> exact x86 integer indefinite (INT16_MIN / INT32_MIN / INT64_MIN) */
+    int bad_indef = 0;
+    double bad_vals[] = { (double)NAN, (double)INFINITY, -(double)INFINITY, 1e30, -1e30 };
+    c->fpu_cw = 0x0E7Fu;
+    for (size_t i = 0; i < sizeof(bad_vals) / sizeof(bad_vals[0]); ++i) {
+        int16_t i16a = 0, i16b = 0; int32_t i32a = 0, i32b = 0; int64_t i64a = 0, i64b = 0;
+        wri16(SCR, bad_vals[i]);      memcpy(&i16a, gm + SCR, 2);
+        hf_wri16(gm, SCR, bad_vals[i]); memcpy(&i16b, gm + SCR, 2);
+        wri32(SCR, bad_vals[i]);      memcpy(&i32a, gm + SCR, 4);
+        hf_wri32(gm, SCR, bad_vals[i]); memcpy(&i32b, gm + SCR, 4);
+        wri64(SCR, bad_vals[i]);      memcpy(&i64a, gm + SCR, 8);
+        hf_wri64(gm, SCR, bad_vals[i]); memcpy(&i64b, gm + SCR, 8);
+        if (i16a != INT16_MIN || i16b != INT16_MIN ||
+            i32a != INT32_MIN || i32b != INT32_MIN ||
+            i64a != INT64_MIN || i64b != INT64_MIN) bad_indef++;
+    }
+    CHECK(bad_indef == 0, "wri*/hf_wri* NaN/Inf/OOR emit exact x86 INT*_MIN indefinite (bad=%d)", bad_indef);
+
+    /* Exact Morpheme L_01A39840 (TaskAnimSyncEventsUpdateSyncEventPos) truncation check */
+    c->fpu_cw = 0x027Fu | 0x0C00u; /* fnstcw; or 0xC00; fldcw */
+    wri64(SCR, 1.70);
+    uint32_t ev_idx = rd32(SCR);
+    float ev_frac = (float)(1.70 - (double)ev_idx);
+    CHECK(ev_idx == 1u && ev_frac > 0.69f && ev_frac < 0.71f,
+          "Morpheme L_01A39840 sync event pos 1.70 -> idx=%u frac=%.3f (must not round to 2/-0.30)",
+          ev_idx, ev_frac);
+
+    /* 6b. Live L_00406160 (orig vs fast) using fldcw|0xC00 + fistp on quantized u16 & u8 keyframe times */
+    const uint32_t STACK_VA = 0x040FF000u;
+    const uint32_t KT_U16   = 0x040F9000u;
+    const uint32_t KT_U8    = 0x040F9100u;
+    const uint32_t OUT_VA   = 0x040F9200u;
+    const uint16_t u16_keys[4] = { 0u, 21845u, 43690u, 65535u };
+    const uint8_t  u8_keys[4]  = { 0u, 85u, 170u, 255u };
+    memcpy(gm + KT_U16, u16_keys, sizeof(u16_keys));
+    memcpy(gm + KT_U8,  u8_keys,  sizeof(u8_keys));
+    int mis_6160 = 0;
+    for (int fmt = 0; fmt <= 1; ++fmt) {
+        for (int k = 0; k < 40; ++k) {
+            float t = (float)k * 0.025f;
+            CPU ca, cb; memset(&ca, 0, sizeof(ca)); memset(&cb, 0, sizeof(cb));
+            ca.esp = STACK_VA; ca.eax = (uint32_t)fmt; ca.ecx = fmt ? KT_U16 : KT_U8;
+            ca.esi = 4u; ca.edi = OUT_VA;
+            push32(&ca, OUT_VA + 8u); push32(&ca, OUT_VA + 4u); push32(&ca, f32_bits(t));
+            push32(&ca, f32_bits(1.0f)); push32(&ca, 0u); push32(&ca, 0x61600001u);
+            orig_L_00406160(&ca);
+            uint32_t a0 = rd32(OUT_VA), a1 = rd32(OUT_VA + 4u), a2 = rd32(OUT_VA + 8u);
+
+            cb.esp = STACK_VA; cb.eax = (uint32_t)fmt; cb.ecx = fmt ? KT_U16 : KT_U8;
+            cb.esi = 4u; cb.edi = OUT_VA + 32u;
+            push32(&cb, OUT_VA + 40u); push32(&cb, OUT_VA + 36u); push32(&cb, f32_bits(t));
+            push32(&cb, f32_bits(1.0f)); push32(&cb, 0u); push32(&cb, 0x61600001u);
+            fast_L_00406160(&cb);
+            uint32_t b0 = rd32(OUT_VA + 32u), b1 = rd32(OUT_VA + 36u), b2 = rd32(OUT_VA + 40u);
+            if (a0 != b0 || a1 != b1 || a2 != b2 || ca.fpu_cw != cb.fpu_cw) mis_6160++;
+        }
+    }
+    CHECK(mis_6160 == 0, "UE3 L_00406160 (fldcw|0xC00 + wri64) orig vs fast parity x80 (mismatches=%d)", mis_6160);
+
+    /* 6c. Live L_00402380 (orig vs fast) on synthetic multi-section 0x1234 NTAnim with poisoned [tt - 4].
+     * Without the 0002 negative/NaN clamp guard, t=-0.30f / NaN reads [tt - 4]=0x00030001 ->
+     * [edx + 8]=0x9F45377C -> src VA 0xA355397C (beyond 320 MB arena) -> instant SIGSEGV! */
+    const uint32_t ANIM_VA   = 0x04100000u;
+    const uint32_t OUTA_ANIM = 0x04140000u;
+    const uint32_t OUTB_ANIM = 0x04140100u;
+    const uint32_t REF_ANIM  = 0x04140200u;
+    memset(gm + ANIM_VA, 0, 0x31000u);
+    wr16(ANIM_VA + 0x00u, 0x0040u);      /* var_group_off */
+    wr16(ANIM_VA + 0x02u, 1u);           /* num_channels */
+    wr32(ANIM_VA + 0x04u, 0x0060u);      /* tt_off */
+    wr32(ANIM_VA + 0x08u, 0x0100u);      /* sec_base_off */
+    wr32(ANIM_VA + 0x0Cu, 0x0080u);      /* chan_meta_off */
+    wr32(ANIM_VA + 0x10u, 0x0020u);      /* base10 = ANIM_VA + (0x20 << 4) = ANIM_VA + 0x200 */
+    wr32(ANIM_VA + 0x14u, 0u);           /* uniform_off */
+    wr16(ANIM_VA + 0x18u, 1u);           /* num_var_groups */
+    wr16(ANIM_VA + 0x1Au, 0u);           /* num_const */
+    wr16(ANIM_VA + 0x1Cu, 0u);           /* num_uniform */
+    wr16(ANIM_VA + 0x1Eu, 0x1234u);      /* magic */
+    wr8 (ANIM_VA + 0x20u, 0u);           /* remap[0] = 0 */
+    /* var_group[0] at +0x40 */
+    wr16(ANIM_VA + 0x40u, 0u);           /* first_chan_idx */
+    wr16(ANIM_VA + 0x42u, 1u);           /* num_chans_in_group */
+    wr16(ANIM_VA + 0x44u, 1u);           /* num_sections */
+    wr16(ANIM_VA + 0x46u, 0u);           /* tt_start_idx */
+    /* POISON time_table[-1].offset at +0x5C and [sec_base + 0x30001 + 8] */
+    wr32(ANIM_VA + 0x5Cu, 0x00030001u);
+    wr32(ANIM_VA + 0x0100u + 0x00030001u + 8u, 0x9F45377Cu);
+    /* time_table[0] at +0x60 */
+    wrss(ANIM_VA + 0x60u, 0.0f);
+    wr32(ANIM_VA + 0x64u, 0x00000000u);
+    /* channel metadata[0] at +0x80: flags at +0x88 -> ncomp=3 (3<<2), type=2 u16 (2<<4), has_deriv=1 (bit31=0) */
+    wrss(ANIM_VA + 0x80u, 1.0f);
+    wrss(ANIM_VA + 0x84u, 0.0f);
+    wr32(ANIM_VA + 0x88u, (3u << 2) | (2u << 4));
+    wrss(ANIM_VA + 0x8Cu, 1.0f);
+    /* section[0] at +0x100 */
+    wrss(ANIM_VA + 0x100u, 1.0f);        /* duration */
+    wr16(ANIM_VA + 0x104u, 0u);          /* start_tick */
+    wr8 (ANIM_VA + 0x106u, 2u);          /* kt_fmt = 2 (float) */
+    wr8 (ANIM_VA + 0x107u, 1u);          /* num_chans_in_sec */
+    wr32(ANIM_VA + 0x108u, 0u);          /* data_off -> ANIM_VA + 0x200 */
+    wr16(ANIM_VA + 0x10Cu, 2u);          /* num_keys = 2 */
+    wr16(ANIM_VA + 0x10Eu, 0u);          /* kt_idx = 0 */
+    wrss(ANIM_VA + 0x110u, 0.0f);        /* key_time[0] */
+    wrss(ANIM_VA + 0x114u, 1.0f);        /* key_time[1] */
+    /* keyframe data at +0x200: 2 keys x (6B val + 6B deriv) = 24B */
+    const uint16_t kf_data[12] = {
+        0x1000u, 0x2000u, 0x3000u, 0x0010u, 0x0020u, 0x0030u,
+        0x4000u, 0x5000u, 0x6000u, 0x0040u, 0x0050u, 0x0060u
+    };
+    memcpy(gm + ANIM_VA + 0x200u, kf_data, sizeof(kf_data));
+
+    /* Capture reference output at t = 0.0f */
+    memset(gm + REF_ANIM, 0xCC, 32);
+    {
+        CPU cr; memset(&cr, 0, sizeof(cr)); cr.esp = STACK_VA;
+        push32(&cr, REF_ANIM); push32(&cr, f32_bits(0.0f)); push32(&cr, ANIM_VA); push32(&cr, 0x23800000u);
+        orig_L_00402380(&cr);
+    }
+
+    float test_ts[5] = { 0.0f, 0.25f, -0.30f, -1e-6f, NAN };
+    int bad_2380 = 0;
+    for (int i = 0; i < 5; ++i) {
+        memset(gm + OUTA_ANIM, 0xAA, 32);
+        memset(gm + OUTB_ANIM, 0xBB, 32);
+        CPU ca, cb; memset(&ca, 0, sizeof(ca)); memset(&cb, 0, sizeof(cb));
+        ca.esp = STACK_VA;
+        push32(&ca, OUTA_ANIM); push32(&ca, f32_bits(test_ts[i])); push32(&ca, ANIM_VA); push32(&ca, 0x23800001u);
+        orig_L_00402380(&ca);
+
+        cb.esp = STACK_VA;
+        push32(&cb, OUTB_ANIM); push32(&cb, f32_bits(test_ts[i])); push32(&cb, ANIM_VA); push32(&cb, 0x23800001u);
+        fast_L_00402380(&cb);
+
+        if (memcmp(gm + OUTA_ANIM, gm + OUTB_ANIM, 16) != 0) bad_2380++;
+        /* Negative & NaN times must clamp to 0.0f and match REF_ANIM bit-for-bit */
+        if (!(test_ts[i] >= 0.0f)) {
+            if (memcmp(gm + OUTA_ANIM, gm + REF_ANIM, 16) != 0) bad_2380++;
+        }
+    }
+    CHECK(bad_2380 == 0,
+          "UE3 L_00402380 (orig vs fast) survives t={0,0.25,-0.30,-1e-6,NaN} w/ poisoned [tt-4] (bad=%d)",
+          bad_2380);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
@@ -842,6 +1042,7 @@ int main(void) {
     test_suite3_ntjobcode_L_11308590();
     test_suite4_ue3_L_00766BA0();
     test_suite5_ue3_math();
+    test_suite6_fpu_cw_and_ntanim_regression();
 
     printf("=== test_hot_fast_host: %d PASS, %d FAIL ===\n", g_pass, g_fail);
 

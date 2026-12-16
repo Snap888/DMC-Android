@@ -510,6 +510,7 @@ Java_org_dmcrecomp_port_NativeEngineBridge_nativeStartEngine(
         (*env)->ReleaseStringUTFChars(env, customDriverLib, cl);
     }
 
+    dmc_engine_set_paused(0);
     g_launch_running = 1;
     pthread_t th;
     pthread_attr_t attr;
@@ -679,10 +680,30 @@ Java_org_dmcrecomp_port_NativeEngineBridge_nativeGetUiContext(
 }
 
 JNIEXPORT void JNICALL
+Java_org_dmcrecomp_port_NativeEngineBridge_nativeSetEnginePaused(
+        JNIEnv *env, jclass clazz, jboolean paused) {
+    (void)env;
+    (void)clazz;
+    dmc_engine_set_paused(paused ? 1 : 0);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_org_dmcrecomp_port_NativeEngineBridge_nativeIsEnginePaused(
+        JNIEnv *env, jclass clazz) {
+    (void)env;
+    (void)clazz;
+    return dmc_engine_is_paused() ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL
 Java_org_dmcrecomp_port_NativeEngineBridge_nativeShutdown(
         JNIEnv *env, jclass clazz) {
     (void)clazz;
+    /* Unpause BEFORE acquiring g_lock or tearing down host subsystems so no
+     * parked guest thread can ever stall shutdown. */
+    dmc_engine_set_paused(0);
     pthread_mutex_lock(&g_lock);
+    dmc_engine_set_paused(0);
     if (g_game_window) {
         ANativeWindow_release(g_game_window);
         g_game_window = NULL;

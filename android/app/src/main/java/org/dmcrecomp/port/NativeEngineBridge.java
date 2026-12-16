@@ -101,5 +101,8 @@ public class NativeEngineBridge {
 
     public static native int nativeGetUiContext();
 
+    public static native void nativeSetEnginePaused(boolean paused);
+    public static native boolean nativeIsEnginePaused();
+
     public static native void nativeShutdown();
 }

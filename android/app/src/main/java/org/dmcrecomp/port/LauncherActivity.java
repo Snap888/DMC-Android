@@ -98,6 +98,8 @@ public class LauncherActivity extends Activity
     private View launcherContainer;
     private TouchGamepadOverlayView touchGamepadOverlay;
     private TextView txtFpsCounter;
+    private HudLayoutConfig hudLayoutConfig;
+    private CustomPauseMenuController pauseMenuController;
 
     private final Handler fpsHandler = new Handler(Looper.getMainLooper());
     private long lastFpsSampleMs = 0L;
@@ -175,6 +177,7 @@ public class LauncherActivity extends Activity
     private boolean suppressDriverSpinnerEvent = false;
     private boolean savedPerfBoostPref = false;
     private boolean suppressGraphicsUiEvents = false;
+    private boolean suppressControlsUiEvents = false;
 
     private int panelWidth    = 1280;
     private int panelHeight   = 720;
@@ -214,7 +217,7 @@ public class LauncherActivity extends Activity
         updateStoragePermissionBanner();
         gamepadMapper.detectConnectedGamepads();
         updateGamepadStatusLabel();
-        if (gameplayActive) {
+        if (gameplayActive && (pauseMenuController == null || !pauseMenuController.isOpen())) {
             startFpsOverlay();
         }
     }
@@ -236,13 +239,32 @@ public class LauncherActivity extends Activity
     @Override
     protected void onDestroy() {
         stopFpsOverlay(true);
+        if (pauseMenuController != null) {
+            pauseMenuController.release();
+        }
+        NativeEngineBridge.nativeSetEnginePaused(false);
         NativeEngineBridge.nativeShutdown();
         ioExecutor.shutdownNow();
         super.onDestroy();
     }
 
+    @SuppressWarnings("deprecation")
+    @Override
+    public void onBackPressed() {
+        if (gameplayActive && pauseMenuController != null) {
+            if (!pauseMenuController.handleBackPressed()) {
+                pauseMenuController.openPauseMenu();
+            }
+            return;
+        }
+        super.onBackPressed();
+    }
+
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
+        if (pauseMenuController != null && pauseMenuController.isOpen()) {
+            return super.dispatchKeyEvent(event);
+        }
         if (gamepadMapper.onKeyEvent(event)) {
             return true;
         }
@@ -251,6 +273,9 @@ public class LauncherActivity extends Activity
 
     @Override
     public boolean dispatchGenericMotionEvent(MotionEvent event) {
+        if (pauseMenuController != null && pauseMenuController.isOpen()) {
+            return super.dispatchGenericMotionEvent(event);
+        }
         if (gamepadMapper.onGenericMotionEvent(event)) {
             return true;
         }
@@ -312,18 +337,28 @@ public class LauncherActivity extends Activity
         chipVulkan          = findViewById(R.id.chipVulkan);
         chkSkipMovies       = findViewById(R.id.chkSkipMovies);
         chkToggleStances    = findViewById(R.id.chkToggleStances);
+        chkToggleStances.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            if (suppressControlsUiEvents || suppressGraphicsUiEvents) return;
+            touchGamepadOverlay.setAngelDemonToggleMode(isChecked);
+            savePreferences();
+        });
         seekCameraSens      = findViewById(R.id.seekCameraSens);
         txtCameraSensValue  = findViewById(R.id.txtCameraSensValue);
         seekCameraSens.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override
             public void onProgressChanged(SeekBar sb, int progress, boolean fromUser) {
                 updateCameraSensLabel();
+                if (fromUser && !suppressControlsUiEvents) {
+                    touchGamepadOverlay.setCameraSensitivity(cameraSensX10() / 10.0f);
+                }
             }
             @Override
             public void onStartTrackingTouch(SeekBar sb) { }
             @Override
             public void onStopTrackingTouch(SeekBar sb) {
-                savePreferences();
+                if (!suppressControlsUiEvents) {
+                    savePreferences();
+                }
             }
         });
         imgGameLogo         = findViewById(R.id.imgGameLogo);
@@ -404,6 +439,183 @@ public class LauncherActivity extends Activity
         btnAddDriver.setOnClickListener(v -> openDriverZipPicker());
         btnRemoveDriver.setOnClickListener(v -> removeSelectedCustomDriver());
         btnStart.setOnClickListener(v -> startEngineLaunch());
+
+        initCustomPauseAndHudConfig();
+    }
+
+    private void initCustomPauseAndHudConfig() {
+        hudLayoutConfig = HudLayoutConfig.load(this);
+        touchGamepadOverlay.setHudLayoutConfig(hudLayoutConfig);
+        touchGamepadOverlay.setManualModeOverride(hudLayoutConfig.hudModeOverride);
+
+        View pauseRoot = findViewById(R.id.pauseMenuRoot);
+        pauseMenuController = new CustomPauseMenuController(
+                this,
+                pauseRoot,
+                touchGamepadOverlay,
+                hudLayoutConfig,
+                new CustomPauseMenuController.HostCallbacks() {
+                    @Override
+                    public int getCameraSensX10() {
+                        return cameraSensX10();
+                    }
+
+                    @Override
+                    public void setCameraSensX10(int sensX10) {
+                        int clamped = Math.max(CAM_SENS_MIN_X10,
+                                Math.min(CAM_SENS_MIN_X10 + seekCameraSens.getMax(), sensX10));
+                        suppressControlsUiEvents = true;
+                        seekCameraSens.setProgress(clamped - CAM_SENS_MIN_X10);
+                        updateCameraSensLabel();
+                        suppressControlsUiEvents = false;
+                        touchGamepadOverlay.setCameraSensitivity(clamped / 10.0f);
+                        savePreferences();
+                    }
+
+                    @Override
+                    public boolean isComboFlowEnabled() {
+                        return chkToggleStances != null && chkToggleStances.isChecked();
+                    }
+
+                    @Override
+                    public void setComboFlowEnabled(boolean enabled) {
+                        suppressControlsUiEvents = true;
+                        if (chkToggleStances != null) {
+                            chkToggleStances.setChecked(enabled);
+                        }
+                        suppressControlsUiEvents = false;
+                        touchGamepadOverlay.setAngelDemonToggleMode(enabled);
+                        savePreferences();
+                    }
+
+                    @Override
+                    public void onPauseMenuOpened() {
+                        NativeEngineBridge.nativeSetEnginePaused(true);
+                        stopFpsOverlay(false);
+                        touchGamepadOverlay.setExternalPaused(true);
+                        applyImmersiveFullscreen();
+                    }
+
+                    @Override
+                    public void onPauseMenuClosed(int postResumeXInputMask) {
+                        hudLayoutConfig = pauseMenuController.getHudLayoutConfig();
+                        touchGamepadOverlay.setHudLayoutConfig(hudLayoutConfig);
+                        touchGamepadOverlay.setAngelDemonToggleMode(chkToggleStances.isChecked());
+                        touchGamepadOverlay.setCameraSensitivity(cameraSensX10() / 10.0f);
+                        savePreferences();
+
+                        updateTouchOverlayVisibility();
+                        if (gameplayActive && hudLayoutConfig.showFps) {
+                            startFpsOverlay();
+                        } else {
+                            stopFpsOverlay(true);
+                        }
+
+                        touchGamepadOverlay.setExternalPaused(false);
+                        NativeEngineBridge.nativeSetEnginePaused(false);
+                        if (postResumeXInputMask != 0) {
+                            touchGamepadOverlay.pulseXInputMask(postResumeXInputMask);
+                        }
+                        applyImmersiveFullscreen();
+                    }
+
+                    @Override
+                    public void onEditModeChanged(boolean inEditMode) {
+                        updateTouchOverlayVisibility();
+                        if (txtFpsCounter != null) {
+                            if (inEditMode) {
+                                txtFpsCounter.setVisibility(View.GONE);
+                            } else if (gameplayActive && hudLayoutConfig != null && hudLayoutConfig.showFps) {
+                                txtFpsCounter.setVisibility(View.VISIBLE);
+                            }
+                        }
+                        applyImmersiveFullscreen();
+                    }
+
+                    @Override
+                    public void onHudConfigChanged(HudLayoutConfig config) {
+                        if (config != null) {
+                            hudLayoutConfig = config;
+                        }
+                        updateTouchOverlayVisibility();
+                        if (gameplayActive && pauseMenuController != null && !pauseMenuController.isInEditMode()) {
+                            if (pauseMenuController.isOpen()) {
+                                if (txtFpsCounter != null) {
+                                    updateFpsPillPosition();
+                                    txtFpsCounter.setVisibility(
+                                            (hudLayoutConfig != null && hudLayoutConfig.showFps)
+                                                    ? View.VISIBLE : View.GONE);
+                                }
+                            } else if (hudLayoutConfig != null && hudLayoutConfig.showFps) {
+                                startFpsOverlay();
+                            } else {
+                                stopFpsOverlay(true);
+                            }
+                        }
+                    }
+
+                    @Override
+                    public void onReturnToLauncherRequested() {
+                        returnToLauncherFromPause();
+                    }
+                });
+
+        touchGamepadOverlay.setOnCustomPauseListener(() -> {
+            if (gameplayActive && pauseMenuController != null) {
+                pauseMenuController.openPauseMenu();
+            }
+        });
+    }
+
+    private boolean shouldShowTouchOverlay() {
+        if (!gameplayActive) return false;
+        if (pauseMenuController != null && pauseMenuController.isInEditMode()) {
+            return true;
+        }
+        int vis = (hudLayoutConfig != null) ? hudLayoutConfig.touchVisibility : HudLayoutConfig.VIS_AUTO;
+        if (vis == HudLayoutConfig.VIS_ALWAYS_SHOW) return true;
+        if (vis == HudLayoutConfig.VIS_ALWAYS_HIDE) return false;
+        return !gamepadMapper.isPhysicalConnected();
+    }
+
+    private void updateTouchOverlayVisibility() {
+        if (touchGamepadOverlay != null) {
+            touchGamepadOverlay.setVisibility(shouldShowTouchOverlay() ? View.VISIBLE : View.GONE);
+        }
+        updateFpsPillPosition();
+    }
+
+    private void returnToLauncherFromPause() {
+        /* Synchronously commit both launcher and HUD layout SharedPreferences so no
+         * queued async apply() writes are dropped by Runtime.getRuntime().exit(0). */
+        savePreferences(true);
+        if (hudLayoutConfig != null) {
+            hudLayoutConfig.save(this);
+        }
+        getSharedPreferences("dmc_recomp_hud_layout_v1", MODE_PRIVATE)
+                .edit()
+                .putLong("last_flush_ms", System.currentTimeMillis())
+                .commit();
+
+        gameplayActive = false;
+        launchBusy = false;
+        stopFpsOverlay(true);
+        if (pauseMenuController != null) {
+            pauseMenuController.closeImmediately();
+        }
+        touchGamepadOverlay.setExternalPaused(false);
+        touchGamepadOverlay.setVisibility(View.GONE);
+        splashSurfaceView.setVisibility(View.GONE);
+        launcherContainer.setVisibility(View.VISIBLE);
+        returnToPortraitLauncher();
+        NativeEngineBridge.nativeSetEnginePaused(false);
+
+        /* Relaunch into a clean Portrait Launcher process so the 3 GB guest arena,
+         * DXVK Vulkan device, AAudio stream, and UE3 worker threads reset cleanly. */
+        Intent relaunch = new Intent(this, LauncherActivity.class);
+        relaunch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
+        startActivity(relaunch);
+        Runtime.getRuntime().exit(0);
     }
 
     @SuppressWarnings("deprecation")
@@ -554,6 +766,10 @@ public class LauncherActivity extends Activity
     }
 
     private void savePreferences() {
+        savePreferences(false);
+    }
+
+    private void savePreferences(boolean syncCommit) {
         SharedPreferences.Editor ed = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit();
         if (selectedGameDir != null) {
             ed.putString(KEY_GAME_DIR, selectedGameDir);
@@ -565,7 +781,12 @@ public class LauncherActivity extends Activity
         ed.putBoolean(KEY_TOGGLE_ST, chkToggleStances.isChecked());
         ed.putInt(KEY_CAM_SENS, cameraSensX10());
         ed.putString(KEY_VK_DRIVER, selectedDriverId);
-        ed.apply();
+        if (syncCommit) {
+            ed.putLong("last_flush_ms", System.currentTimeMillis());
+            ed.commit();
+        } else {
+            ed.apply();
+        }
     }
 
     private int cameraSensX10() {
@@ -962,6 +1183,12 @@ public class LauncherActivity extends Activity
 
         touchGamepadOverlay.setAngelDemonToggleMode(toggleStance);
         touchGamepadOverlay.setCameraSensitivity(cameraSensX10() / 10.0f);
+        if (hudLayoutConfig != null) {
+            touchGamepadOverlay.setHudLayoutConfig(hudLayoutConfig);
+            touchGamepadOverlay.setManualModeOverride(hudLayoutConfig.hudModeOverride);
+        }
+        touchGamepadOverlay.setExternalPaused(false);
+        NativeEngineBridge.nativeSetEnginePaused(false);
 
         /* Match Android SurfaceHolder fixed buffer resolution to the selected preset
          * so DXVK Vulkan swapchain == D3D9 backbuffer (1:1 m_fsCopy) and Android's
@@ -1007,7 +1234,7 @@ public class LauncherActivity extends Activity
         if (rawLp instanceof ViewGroup.MarginLayoutParams) {
             ViewGroup.MarginLayoutParams lp = (ViewGroup.MarginLayoutParams) rawLp;
             float density = getResources().getDisplayMetrics().density;
-            int leftDp = gamepadMapper.isPhysicalConnected() ? 42 : 148;
+            int leftDp = shouldShowTouchOverlay() ? 148 : 42;
             lp.setMarginStart(Math.round(leftDp * density));
             lp.topMargin = Math.round(14 * density);
             txtFpsCounter.setLayoutParams(lp);
@@ -1016,7 +1243,15 @@ public class LauncherActivity extends Activity
 
     private void startFpsOverlay() {
         if (txtFpsCounter == null) return;
+        if (hudLayoutConfig != null && !hudLayoutConfig.showFps) {
+            stopFpsOverlay(true);
+            return;
+        }
         updateFpsPillPosition();
+        if (pauseMenuController != null && pauseMenuController.isOpen()) {
+            txtFpsCounter.setVisibility(pauseMenuController.isInEditMode() ? View.GONE : View.VISIBLE);
+            return;
+        }
         txtFpsCounter.setVisibility(View.VISIBLE);
         if (!fpsPolling) {
             fpsPolling = true;
@@ -1041,6 +1276,11 @@ public class LauncherActivity extends Activity
             if (stage < 0) {
                 launchBusy = false;
                 gameplayActive = false;
+                if (pauseMenuController != null) {
+                    pauseMenuController.closeImmediately();
+                }
+                touchGamepadOverlay.setExternalPaused(false);
+                NativeEngineBridge.nativeSetEnginePaused(false);
                 returnToPortraitLauncher();
                 stopFpsOverlay(true);
                 splashSurfaceView.setVisibility(View.GONE);
@@ -1054,8 +1294,7 @@ public class LauncherActivity extends Activity
                 gameplayActive = true;
                 splashSurfaceView.setVisibility(View.GONE);
                 launcherContainer.setVisibility(View.GONE);
-                touchGamepadOverlay.setVisibility(
-                        gamepadMapper.isPhysicalConnected() ? View.GONE : View.VISIBLE);
+                updateTouchOverlayVisibility();
                 startFpsOverlay();
                 txtEngineStatus.setText(message);
                 txtEngineStatus.setTextColor(getColor(R.color.status_ok));
@@ -1088,6 +1327,11 @@ public class LauncherActivity extends Activity
         runOnUiThread(() -> {
             launchBusy = false;
             gameplayActive = false;
+            if (pauseMenuController != null) {
+                pauseMenuController.closeImmediately();
+            }
+            touchGamepadOverlay.setExternalPaused(false);
+            NativeEngineBridge.nativeSetEnginePaused(false);
             returnToPortraitLauncher();
             stopFpsOverlay(true);
             splashSurfaceView.setVisibility(View.GONE);
@@ -1104,8 +1348,7 @@ public class LauncherActivity extends Activity
         runOnUiThread(() -> {
             updateGamepadStatusLabel();
             if (gameplayActive) {
-                touchGamepadOverlay.setVisibility(active ? View.GONE : View.VISIBLE);
-                updateFpsPillPosition();
+                updateTouchOverlayVisibility();
             }
         });
     }

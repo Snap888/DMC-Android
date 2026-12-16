@@ -582,12 +582,47 @@ static inline double rdi32(uint32_t a) { int32_t i; memcpy(&i, g_guest_mem + (si
 static inline double rdi64(uint32_t a) { int64_t i; memcpy(&i, g_guest_mem + (size_t)a, 8); return (double)i; }
 static inline void   wrf32(uint32_t a, double v) { float f = (float)v; memcpy(g_guest_mem + (size_t)a, &f, 4); }
 static inline void   wrf64(uint32_t a, double v) { memcpy(g_guest_mem + (size_t)a, &v, 8); }
-static inline void   wri16(uint32_t a, double v) { int16_t i = (int16_t)nearbyint(v); memcpy(g_guest_mem + (size_t)a, &i, 2); }
-static inline void   wri32(uint32_t a, double v) { int32_t i = (int32_t)nearbyint(v); memcpy(g_guest_mem + (size_t)a, &i, 4); }
-static inline void   wri64(uint32_t a, double v) { int64_t i = (int64_t)nearbyint(v); memcpy(g_guest_mem + (size_t)a, &i, 8); }
-static inline void   wri16_trunc(uint32_t a, double v) { int16_t i = (int16_t)v; memcpy(g_guest_mem + (size_t)a, &i, 2); }
-static inline void   wri32_trunc(uint32_t a, double v) { int32_t i = (int32_t)v; memcpy(g_guest_mem + (size_t)a, &i, 4); }
-static inline void   wri64_trunc(uint32_t a, double v) { int64_t i = (int64_t)v; memcpy(g_guest_mem + (size_t)a, &i, 8); }
+static inline double fpu_round_cw(uint16_t cw, double v) {
+    switch ((cw >> 10) & 3u) {
+        case 0u: return nearbyint(v); /* RC=00: round to nearest even (default 0x027F/0x037F/0) */
+        case 1u: return floor(v);     /* RC=01: round down (-inf) */
+        case 2u: return ceil(v);      /* RC=10: round up (+inf) */
+        default: return trunc(v);     /* RC=11: round toward zero (0x0C00, MSVC (int)/(uint32_t) cast) */
+    }
+}
+static inline void   wri16_cw(uint16_t cw, uint32_t a, double v) {
+    double r = fpu_round_cw(cw, v);
+    int16_t i = (r >= -32768.0 && r <= 32767.0) ? (int16_t)r : INT16_MIN;
+    memcpy(g_guest_mem + (size_t)a, &i, 2);
+}
+static inline void   wri32_cw(uint16_t cw, uint32_t a, double v) {
+    double r = fpu_round_cw(cw, v);
+    int32_t i = (r >= -2147483648.0 && r <= 2147483647.0) ? (int32_t)r : INT32_MIN;
+    memcpy(g_guest_mem + (size_t)a, &i, 4);
+}
+static inline void   wri64_cw(uint16_t cw, uint32_t a, double v) {
+    double r = fpu_round_cw(cw, v);
+    int64_t i = (r >= -9223372036854775808.0 && r < 9223372036854775808.0) ? (int64_t)r : INT64_MIN;
+    memcpy(g_guest_mem + (size_t)a, &i, 8);
+}
+#define wri16(a, v) wri16_cw(c->fpu_cw, (a), (v))
+#define wri32(a, v) wri32_cw(c->fpu_cw, (a), (v))
+#define wri64(a, v) wri64_cw(c->fpu_cw, (a), (v))
+static inline void   wri16_trunc(uint32_t a, double v) {
+    double r = trunc(v);
+    int16_t i = (r >= -32768.0 && r <= 32767.0) ? (int16_t)r : INT16_MIN;
+    memcpy(g_guest_mem + (size_t)a, &i, 2);
+}
+static inline void   wri32_trunc(uint32_t a, double v) {
+    double r = trunc(v);
+    int32_t i = (r >= -2147483648.0 && r <= 2147483647.0) ? (int32_t)r : INT32_MIN;
+    memcpy(g_guest_mem + (size_t)a, &i, 4);
+}
+static inline void   wri64_trunc(uint32_t a, double v) {
+    double r = trunc(v);
+    int64_t i = (r >= -9223372036854775808.0 && r < 9223372036854775808.0) ? (int64_t)r : INT64_MIN;
+    memcpy(g_guest_mem + (size_t)a, &i, 8);
+}
 
 static inline double rdf80(uint32_t a) {
     unsigned char b[10];
