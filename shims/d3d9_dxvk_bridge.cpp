@@ -110,11 +110,24 @@ struct ProxyEntry {
     uint32_t      guest_refs  = 0u;
     bool          retired     = false;
 
+    /* Cached immutable D3D9 resource metadata (avoids GetDesc/GetLevelDesc per Lock) */
+    bool          desc_cached   = false;
+    bool          fresh_buffer  = false; /* Brand-new VB/IB never written yet */
+    uint32_t      cached_size   = 0u;    /* VB/IB byte size */
+    uint32_t      cached_width  = 0u;    /* Surface / Texture level-0 width */
+    uint32_t      cached_height = 0u;    /* Surface / Texture level-0 height */
+    uint32_t      cached_usage  = 0u;
+    D3DFORMAT     cached_fmt    = D3DFMT_UNKNOWN;
+    D3DPOOL       cached_pool   = D3DPOOL_DEFAULT;
+
     /* Reusable 32-bit guest staging buffer for VB/IB/Surface/Volume locks */
     uint32_t      cached_stage_va  = 0u;
     uint32_t      cached_stage_cap = 0u;
 
-    /* Active locks keyed by subresource (0 for VB/IB/Surface/Volume, level or face*64+level for textures) */
+    /* Zero-alloc fast path for subresource 0 (100% of VBs, IBs, Surfaces, Volumes, mip-0 textures) */
+    ActiveLock    lock0;
+
+    /* Fallback active locks for subresource != 0 (mip > 0 or cube face > 0) */
     std::unordered_map<uint32_t, ActiveLock> locks;
 };
 
@@ -127,6 +140,146 @@ static constexpr size_t MAX_RETIRED_PROXIES = 256u;
 static std::atomic<uint64_t> g_proxy_map_epoch{1u};
 static inline void bump_proxy_epoch_locked() {
     g_proxy_map_epoch.fetch_add(1u, std::memory_order_release);
+}
+
+/* Single-device fast-path pointer cache (eliminates lookup_proxy on every dev_* call) */
+static std::atomic<uint32_t>          g_fast_dev_gva{0u};
+static std::atomic<IDirect3DDevice9*> g_fast_dev_ptr{nullptr};
+
+/* Bumped whenever any VB is locked so SetStreamSource never skips a NeedsUpload() rebind */
+static std::atomic<uint64_t> g_vb_lock_epoch{1u};
+
+/* Per-thread token (zero tlsdesc overhead on AArch64) */
+static inline uintptr_t current_thread_token() {
+#if defined(__aarch64__)
+    return reinterpret_cast<uintptr_t>(__builtin_thread_pointer());
+#else
+    static thread_local uint8_t s_tok = 0u;
+    return reinterpret_cast<uintptr_t>(&s_tok);
+#endif
+}
+
+/* Lock-free render-thread shadow cache for redundant D3D9 state filtering.
+ * Eliminates cross-DSO DXVK calls + DXVK D3D9DeviceLock spinlocks + redundant
+ * GPU constant-buffer dirty flags on unchanged render/sampler/texture/shader/const sets.
+ * Never active during StateBlock recording; invalidated on StateBlock::Apply, Reset,
+ * CreateDevice, shutdown, or cross-thread state mutation. */
+struct BoundObjCache {
+    bool     valid  = false;
+    uint32_t gva    = 0u;
+    uint64_t epoch  = 0u;
+    void*    native = nullptr;
+    uint64_t gen    = 0u;
+};
+
+struct StreamCache {
+    BoundObjCache vb;
+    uint32_t      offset        = 0u;
+    uint32_t      stride        = 0u;
+    uint64_t      vb_lock_epoch = 0u;
+};
+
+struct DeviceStateCache {
+    static constexpr uint32_t kNumSamplers = 21u; /* 0..15, DMAP(256->16), VTX0..3(257..260->17..20) */
+    static constexpr uint32_t kNumStreams  = 16u;
+    static constexpr uint32_t kMaxVsCf     = 256u;
+    static constexpr uint32_t kMaxPsCf     = 224u;
+    static constexpr uint32_t kSmallCfMax  = 16u;
+
+    bool recording = false;
+
+    uint64_t rs_valid[4] = {};
+    DWORD    rs_val[256] = {};
+
+    uint16_t samp_valid[kNumSamplers] = {};
+    DWORD    samp_val[kNumSamplers][14] = {};
+
+    uint64_t tss_valid[8] = {};
+    DWORD    tss_val[8][33] = {};
+
+    BoundObjCache tex[kNumSamplers] = {};
+    StreamCache   stream[kNumStreams] = {};
+    uint32_t      stream_freq_valid = 0u;
+    UINT          stream_freq[kNumStreams] = {};
+
+    BoundObjCache indices = {};
+    BoundObjCache vdecl   = {};
+    BoundObjCache vs      = {};
+    BoundObjCache ps      = {};
+
+    uint64_t vs_cf_valid[4] = {};
+    float    vs_cf[kMaxVsCf * 4u] = {};
+
+    uint64_t ps_cf_valid[4] = {};
+    float    ps_cf[kMaxPsCf * 4u] = {};
+
+    void invalidate_all() {
+        memset(rs_valid, 0, sizeof(rs_valid));
+        memset(samp_valid, 0, sizeof(samp_valid));
+        memset(tss_valid, 0, sizeof(tss_valid));
+        for (uint32_t i = 0u; i < kNumSamplers; ++i) tex[i].valid = false;
+        for (uint32_t i = 0u; i < kNumStreams; ++i)  stream[i].vb.valid = false;
+        stream_freq_valid = 0u;
+        indices.valid = false;
+        vdecl.valid   = false;
+        vs.valid      = false;
+        ps.valid      = false;
+        memset(vs_cf_valid, 0, sizeof(vs_cf_valid));
+        memset(ps_cf_valid, 0, sizeof(ps_cf_valid));
+    }
+};
+
+static DeviceStateCache       g_dev_state;
+static std::atomic<uintptr_t> g_dev_state_owner{0u};
+
+static inline int remap_sampler_idx(uint32_t s) {
+    if (s < 16u) return static_cast<int>(s);
+    if (s == 256u) return 16;
+    if (s >= 257u && s <= 260u) return static_cast<int>(17u + (s - 257u));
+    return -1;
+}
+
+static inline bool cf_range_valid(const uint64_t valid[4], uint32_t start, uint32_t count) {
+    uint32_t w0 = start >> 6;
+    uint32_t b0 = start & 63u;
+    uint64_t m0 = (count == 64u) ? ~0ull : ((1ull << count) - 1ull);
+    if (b0 + count <= 64u) {
+        uint64_t mask = m0 << b0;
+        return (valid[w0] & mask) == mask;
+    }
+    uint32_t lo_cnt = 64u - b0;
+    uint32_t hi_cnt = count - lo_cnt;
+    uint64_t lo_mask = (~0ull) << b0;
+    uint64_t hi_mask = (1ull << hi_cnt) - 1ull;
+    return ((valid[w0] & lo_mask) == lo_mask) && ((valid[w0 + 1u] & hi_mask) == hi_mask);
+}
+
+static inline void cf_range_set(uint64_t valid[4], uint32_t start, uint32_t count) {
+    uint32_t w0 = start >> 6;
+    uint32_t b0 = start & 63u;
+    uint64_t m0 = (count == 64u) ? ~0ull : ((1ull << count) - 1ull);
+    if (b0 + count <= 64u) {
+        valid[w0] |= (m0 << b0);
+        return;
+    }
+    uint32_t lo_cnt = 64u - b0;
+    uint32_t hi_cnt = count - lo_cnt;
+    valid[w0]      |= (~0ull) << b0;
+    valid[w0 + 1u] |= (1ull << hi_cnt) - 1ull;
+}
+
+static inline void cf_range_clear(uint64_t valid[4], uint32_t start, uint32_t count) {
+    uint32_t end = start + count;
+    uint32_t cur = start;
+    while (cur < end) {
+        uint32_t w = cur >> 6;
+        uint32_t b = cur & 63u;
+        uint32_t take = 64u - b;
+        if (take > end - cur) take = end - cur;
+        uint64_t mask = (take == 64u) ? ~0ull : (((1ull << take) - 1ull) << b);
+        valid[w] &= ~mask;
+        cur += take;
+    }
 }
 
 struct BridgeState {
@@ -260,6 +413,10 @@ static bool ensure_backend_loaded() {
     setenv("DXVK_WSI_DRIVER", "Android", 1);
     setenv("DXVK_HUD", "0", 0);
     setenv("DXVK_LOG_LEVEL", "info", 0);
+    /* Cap DXVK shader compiler workers to 2 (1 Low+Normal+High + 1 High) instead of all
+     * 8 SoC cores so background shader compiles do not starve RenderingThread/Wwise or
+     * spike thermal throttling (overwrite=0 preserves any explicit override). */
+    setenv("DXVK_CONFIG", "dxvk.numCompilerThreads = 2", 0);
     if (g_d3d.cache_dir[0]) {
         setenv("DXVK_STATE_CACHE_PATH", g_d3d.cache_dir, 1);
         /* Mesa/Turnip on-disk shader cache: on Android it is off unless asked for, and
@@ -425,8 +582,44 @@ static inline bool is_concrete_iface_kind(D3D9IfaceKind k) {
     return k != IFACE_UNKNOWN && k != IFACE_RESOURCE && k != IFACE_BASETEXTURE;
 }
 
+static void dev_state_reset_locked(bool clear_recording) {
+    g_dev_state_owner.store(0u, std::memory_order_release);
+    if (clear_recording) g_dev_state.recording = false;
+    g_dev_state.invalidate_all();
+}
+
+static void dev_state_invalidate_global(bool clear_recording) {
+    std::lock_guard<std::mutex> lk(g_d3d.mutex);
+    dev_state_reset_locked(clear_recording);
+}
+
+static inline bool dev_state_can_use(uint32_t dev_gva) {
+    if (__builtin_expect(dev_gva == 0u || dev_gva != g_fast_dev_gva.load(std::memory_order_relaxed), 0)) {
+        return false;
+    }
+    uintptr_t self  = current_thread_token();
+    uintptr_t owner = g_dev_state_owner.load(std::memory_order_acquire);
+    if (__builtin_expect(owner == self, 1)) {
+        return !g_dev_state.recording;
+    }
+    std::lock_guard<std::mutex> lk(g_d3d.mutex);
+    owner = g_dev_state_owner.load(std::memory_order_relaxed);
+    if (owner == 0u && !g_dev_state.recording) {
+        g_dev_state.invalidate_all();
+        g_dev_state_owner.store(self, std::memory_order_release);
+        return true;
+    }
+    /* Another thread mutated device state concurrently: drop ownership & invalidate. */
+    dev_state_reset_locked(false);
+    return false;
+}
+
 static void destroy_proxy_entry(ProxyEntry* e) {
     if (!e) return;
+    if (e->lock0.guest_va && e->lock0.guest_va != e->cached_stage_va) {
+        guest_free(e->lock0.guest_va);
+    }
+    e->lock0 = ActiveLock{};
     for (auto& kv : e->locks) {
         if (kv.second.guest_va && kv.second.guest_va != e->cached_stage_va) {
             guest_free(kv.second.guest_va);
@@ -486,6 +679,11 @@ static void evict_stale_proxy_locked(ProxyEntry* old, IUnknown* native, D3D9Ifac
         g_d3d.va_to_proxy.erase(vit);
         bump_proxy_epoch_locked();
     }
+    if (old->kind == IFACE_DEVICE && g_fast_dev_gva.load(std::memory_order_relaxed) == old->guest_va) {
+        g_fast_dev_gva.store(0u, std::memory_order_release);
+        g_fast_dev_ptr.store(nullptr, std::memory_order_release);
+        dev_state_reset_locked(true);
+    }
     destroy_proxy_entry(old);
     g_d3d.stats.active_proxies = static_cast<uint32_t>(g_d3d.ptr_to_proxy.size());
 }
@@ -532,31 +730,30 @@ static uint32_t wrap_native_iface(IUnknown* native, D3D9IfaceKind kind) {
     return alloc_proxy_locked(native, kind);
 }
 
-/* va -> ProxyEntry* cache in front of g_d3d.mutex + va_to_proxy. It is one shared,
- * direct-mapped table guarded by a try-lock flag rather than a thread_local: TLS in
- * this dlopen()ed library goes through the dynamic tlsdesc resolver on every access,
- * which showed up next to lookup_proxy itself in simpleperf. Nearly every D3D call
- * comes from the rendering thread, so the flag's cache line stays on its core; a
- * caller that finds the flag taken just uses the locked map. Entries are only
- * trusted for the epoch they were filled in (bumped on every insert/erase/clear). */
-#define PROXY_LCACHE_SIZE 64u
+/* Per-thread va -> ProxyEntry* direct-mapped cache in front of g_d3d.mutex + va_to_proxy,
+ * plus per-thread Query::GetData poll tracking (avoids dynamic tlsdesc resolver calls
+ * inside dlopen()ed libDmCRecomp.so on Android ARM64). 512 slots cover an active UE3
+ * 3D combat frame's textures/VBs/IBs/shaders with minimal conflict misses. */
+#define PROXY_LCACHE_SIZE 512u
 struct ProxyLookupCache {
-    uint64_t    epoch = 0u;
-    uint32_t    va[PROXY_LCACHE_SIZE] = {};
-    ProxyEntry* e[PROXY_LCACHE_SIZE]  = {};
+    uint64_t         epoch = 0u;
+    uint32_t         va[PROXY_LCACHE_SIZE] = {};
+    ProxyEntry*      e[PROXY_LCACHE_SIZE]  = {};
+    /* Per-thread q_GetData poll tracker (zero tlsdesc overhead) */
+    IDirect3DQuery9* poll_query    = nullptr;
+    uint64_t         poll_start_us = 0u;
+    uint32_t         poll_count    = 0u;
 };
 #if defined(__aarch64__)
-/* One cache per calling thread, found by the thread pointer register (TPIDR_EL0, a
- * single mrs): no TLS resolver call and no atomic read-modify-write per lookup (the
- * 0.7.8 shared try-lock cost ~2% of the rendering thread in __aarch64_swp4_acq). A
- * slot is claimed once with a CAS and then only touched by its owner; a thread that
- * reuses a dead thread's pointer inherits a slot nobody else uses any more. */
-#define PROXY_LCACHE_THREADS 4u
+#define PROXY_LCACHE_THREADS 8u
 static ProxyLookupCache       g_proxy_lcache[PROXY_LCACHE_THREADS];
 static std::atomic<uintptr_t> g_proxy_lcache_owner[PROXY_LCACHE_THREADS];
 static inline ProxyLookupCache* proxy_lcache_mine() {
     const uintptr_t self = reinterpret_cast<uintptr_t>(__builtin_thread_pointer());
-    for (uint32_t i = 0u; i < PROXY_LCACHE_THREADS; ++i) {
+    if (__builtin_expect(g_proxy_lcache_owner[0].load(std::memory_order_relaxed) == self, 1)) {
+        return &g_proxy_lcache[0];
+    }
+    for (uint32_t i = 1u; i < PROXY_LCACHE_THREADS; ++i) {
         if (g_proxy_lcache_owner[i].load(std::memory_order_relaxed) == self) return &g_proxy_lcache[i];
     }
     for (uint32_t i = 0u; i < PROXY_LCACHE_THREADS; ++i) {
@@ -573,15 +770,15 @@ static inline ProxyLookupCache* proxy_lcache_mine() { return &t_proxy_lcache; }
 #endif
 
 static inline uint32_t proxy_lcache_slot(uint32_t va) {
-    return (va * 0x9E3779B1u) >> 26;   /* top 6 bits: 64 slots */
+    return (va * 0x9E3779B1u) >> 23;   /* top 9 bits: 512 slots */
 }
 
 static ProxyEntry* lookup_proxy(uint32_t guest_va) {
     if (!guest_va) return nullptr;
     const uint32_t slot = proxy_lcache_slot(guest_va);
     ProxyLookupCache* pc = proxy_lcache_mine();
-    if (pc && pc->va[slot] == guest_va &&
-        pc->epoch == g_proxy_map_epoch.load(std::memory_order_acquire)) {
+    if (__builtin_expect(pc && pc->va[slot] == guest_va &&
+                         pc->epoch == g_proxy_map_epoch.load(std::memory_order_acquire), 1)) {
         return pc->e[slot];
     }
     ProxyEntry* found = nullptr;
@@ -594,7 +791,9 @@ static ProxyEntry* lookup_proxy(uint32_t guest_va) {
     }
     if (found && pc) {
         if (pc->epoch != epoch) {
-            *pc = ProxyLookupCache{};
+            /* Only zero va[] (2 KB): lookup_proxy checks va[slot] == guest_va and guest_va != 0;
+             * preserves poll_query/poll_start_us/poll_count across proxy create/destroy! */
+            memset(pc->va, 0, sizeof(pc->va));
             pc->epoch = epoch;
         }
         pc->va[slot] = guest_va;
@@ -604,9 +803,63 @@ static ProxyEntry* lookup_proxy(uint32_t guest_va) {
 }
 
 template <typename T>
-static T* unwrap(uint32_t guest_va) {
+static inline T* unwrap(uint32_t guest_va) {
     ProxyEntry* e = lookup_proxy(guest_va);
     return e ? static_cast<T*>(e->native_ptr) : nullptr;
+}
+
+static inline IDirect3DDevice9* unwrap_device(uint32_t guest_va) {
+    if (__builtin_expect(guest_va != 0u &&
+                         guest_va == g_fast_dev_gva.load(std::memory_order_acquire), 1)) {
+        IDirect3DDevice9* d = g_fast_dev_ptr.load(std::memory_order_relaxed);
+        if (__builtin_expect(d != nullptr, 1)) return d;
+    }
+    return unwrap<IDirect3DDevice9>(guest_va);
+}
+
+template <typename T>
+static inline bool bound_obj_is_redundant(BoundObjCache& bc, uint32_t gva,
+                                          ProxyEntry** out_entry, T** out_native,
+                                          uint64_t* out_epoch) {
+    if (gva == 0u) {
+        *out_entry  = nullptr;
+        *out_native = nullptr;
+        *out_epoch  = 0u;
+        return bc.valid && bc.native == nullptr;
+    }
+    uint64_t epoch = g_proxy_map_epoch.load(std::memory_order_acquire);
+    *out_epoch = epoch;
+    if (__builtin_expect(bc.valid && bc.gva == gva && bc.epoch == epoch, 1)) {
+        return true;
+    }
+    ProxyEntry* pe = lookup_proxy(gva);
+    *out_entry  = pe;
+    *out_native = pe ? static_cast<T*>(pe->native_ptr) : nullptr;
+    if (pe && bc.valid && bc.native == pe->native_ptr && bc.gen == pe->generation) {
+        bc.gva   = gva;
+        bc.epoch = epoch;
+        return true;
+    }
+    return false;
+}
+
+static inline void bound_obj_record(BoundObjCache& bc, uint32_t gva,
+                                    ProxyEntry* pe, void* native, uint64_t epoch) {
+    if (gva == 0u) {
+        bc.valid  = true;
+        bc.gva    = 0u;
+        bc.epoch  = 0u;
+        bc.native = nullptr;
+        bc.gen    = 0u;
+    } else if (pe) {
+        bc.valid  = true;
+        bc.gva    = gva;
+        bc.epoch  = epoch;
+        bc.native = native;
+        bc.gen    = pe->generation;
+    } else {
+        bc.valid  = false;
+    }
 }
 
 static const GUID kIID_IDirect3D9                  = {0x81BDCBCAu, 0x64D4u, 0x426Du, {0xAE, 0x8D, 0xAD, 0x01, 0x47, 0xF4, 0x27, 0x5C}};
@@ -803,32 +1056,75 @@ static void compute_surface_layout(D3DFORMAT fmt, uint32_t w, uint32_t h,
     *out_min_row_bytes = w * bpp;
 }
 
-static uint32_t alloc_staging_for_proxy(ProxyEntry* e, uint32_t subres, uint32_t bytes) {
+static uint32_t alloc_staging_for_proxy(ProxyEntry* e, uint32_t subres, uint32_t bytes, uint32_t max_cap = 0u) {
     if (bytes == 0u) bytes = 16u;
     /* Fast path: reuse cached staging buffer for primary subresource (subres == 0) */
-    if (subres == 0u && e->locks.empty()) {
+    if (subres == 0u && !e->lock0.locked) {
         if (e->cached_stage_va && e->cached_stage_cap >= bytes) {
             return e->cached_stage_va;
+        }
+        uint32_t alloc_sz = bytes;
+        if (e->cached_stage_cap > 0u) {
+            /* Dynamic buffer grew: double capacity (capped at full resource size if known)
+             * to stop repeated guest_free/guest_malloc churn on dynamic VB/IB locks. */
+            uint32_t doubled = (e->cached_stage_cap <= 0x40000000u) ? (e->cached_stage_cap * 2u) : bytes;
+            if (doubled > alloc_sz) alloc_sz = doubled;
+            if (max_cap > 0u && alloc_sz > max_cap) alloc_sz = (bytes > max_cap) ? bytes : max_cap;
         }
         if (e->cached_stage_va) {
             guest_free(e->cached_stage_va);
             e->cached_stage_va  = 0u;
             e->cached_stage_cap = 0u;
         }
-        uint32_t va = guest_malloc(bytes);
+        uint32_t va = guest_malloc(alloc_sz);
+        if (!va && alloc_sz > bytes) {
+            alloc_sz = bytes;
+            va = guest_malloc(alloc_sz);
+        }
         if (va) {
             e->cached_stage_va  = va;
-            e->cached_stage_cap = bytes;
+            e->cached_stage_cap = alloc_sz;
         }
         return va;
     }
     return guest_malloc(bytes);
 }
 
-static void release_staging_for_proxy(ProxyEntry* e, uint32_t stage_va) {
+static inline void release_staging_for_proxy(ProxyEntry* e, uint32_t stage_va) {
     if (!stage_va) return;
     if (stage_va == e->cached_stage_va) return; /* keep cached for reuse! */
     guest_free(stage_va);
+}
+
+static inline void store_active_lock(ProxyEntry* e, uint32_t subres, const ActiveLock& lk) {
+    if (__builtin_expect(subres == 0u, 1)) {
+        e->lock0 = lk;
+    } else {
+        e->locks[subres] = lk;
+    }
+}
+
+static inline void flush_and_release_lock(ProxyEntry* e, uint32_t subres) {
+    if (__builtin_expect(subres == 0u, 1)) {
+        if (e->lock0.locked) {
+            if (!(e->lock0.flags & D3DLOCK_READONLY) && e->lock0.native_bits && e->lock0.guest_va) {
+                memcpy(e->lock0.native_bits, guest_ptr(e->lock0.guest_va), e->lock0.copy_bytes);
+            }
+            release_staging_for_proxy(e, e->lock0.guest_va);
+            e->lock0.locked = false;
+            e->lock0.guest_va = 0u;
+            e->lock0.native_bits = nullptr;
+        }
+        return;
+    }
+    auto it = e->locks.find(subres);
+    if (it != e->locks.end() && it->second.locked) {
+        if (!(it->second.flags & D3DLOCK_READONLY) && it->second.native_bits && it->second.guest_va) {
+            memcpy(it->second.native_bits, guest_ptr(it->second.guest_va), it->second.copy_bytes);
+        }
+        release_staging_for_proxy(e, it->second.guest_va);
+        e->locks.erase(it);
+    }
 }
 
 /* Optional backbuffer BMP capture for Phase 5 host verification */
@@ -954,6 +1250,11 @@ static void com_Release(CPU* c) {
             if (cur->guest_refs > 0u) cur->guest_refs--;
 
             if (rc == 0u) {
+                if (cur->kind == IFACE_DEVICE && g_fast_dev_gva.load(std::memory_order_relaxed) == self) {
+                    g_fast_dev_gva.store(0u, std::memory_order_release);
+                    g_fast_dev_ptr.store(nullptr, std::memory_order_release);
+                    dev_state_reset_locked(true);
+                }
                 auto pit = g_d3d.ptr_to_proxy.find(cur->native_ptr);
                 if (pit != g_d3d.ptr_to_proxy.end() && pit->second == cur) {
                     g_d3d.ptr_to_proxy.erase(pit);
@@ -969,11 +1270,16 @@ static void com_Release(CPU* c) {
                  * StateBlock). Unlink from ptr_to_proxy immediately so a recycled native
                  * address can never inherit this stale vtable, and free cached staging RAM.
                  */
+                if (cur->kind == IFACE_DEVICE && g_fast_dev_gva.load(std::memory_order_relaxed) == self) {
+                    g_fast_dev_gva.store(0u, std::memory_order_release);
+                    g_fast_dev_ptr.store(nullptr, std::memory_order_release);
+                    dev_state_reset_locked(true);
+                }
                 auto pit = g_d3d.ptr_to_proxy.find(cur->native_ptr);
                 if (pit != g_d3d.ptr_to_proxy.end() && pit->second == cur) {
                     g_d3d.ptr_to_proxy.erase(pit);
                 }
-                if (cur->cached_stage_va && cur->locks.empty()) {
+                if (cur->cached_stage_va && !cur->lock0.locked && cur->locks.empty()) {
                     guest_free(cur->cached_stage_va);
                     cur->cached_stage_va  = 0u;
                     cur->cached_stage_cap = 0u;
@@ -1235,6 +1541,12 @@ static void d3d9_CreateDevice(CPU* c) {
     if (SUCCEEDED(hr) && dev) {
         g_d3d.device_window = reinterpret_cast<void*>(nat_focus);
         uint32_t dev_gva = wrap_new_native_iface(dev, IFACE_DEVICE);
+        {
+            std::lock_guard<std::mutex> lk(g_d3d.mutex);
+            dev_state_reset_locked(true);
+            g_fast_dev_ptr.store(dev, std::memory_order_relaxed);
+            g_fast_dev_gva.store(dev_gva, std::memory_order_release);
+        }
         wr32(out_va, dev_gva);
         write_pp_to_guest(pp_va, pp, gdev_hwnd ? gdev_hwnd : gfocus);
         g_d3d.stats.devices_created++;
@@ -1389,11 +1701,20 @@ static void surf_LockRect(CPU* c) {
     if (!e || !e->native_ptr || !lr_va) { hle_ret_stdcall(c, 4, static_cast<uint32_t>(D3DERR_INVALIDCALL)); return; }
     auto* s = static_cast<IDirect3DSurface9*>(e->native_ptr);
 
-    D3DSURFACE_DESC desc = {};
-    s->GetDesc(&desc);
+    if (!e->desc_cached) {
+        D3DSURFACE_DESC desc = {};
+        if (SUCCEEDED(s->GetDesc(&desc))) {
+            e->cached_width  = desc.Width;
+            e->cached_height = desc.Height;
+            e->cached_fmt    = desc.Format;
+            e->cached_pool   = desc.Pool;
+            e->cached_usage  = desc.Usage;
+            e->desc_cached   = true;
+        }
+    }
     RECT rect = {};
     const RECT* prect = nullptr;
-    uint32_t lw = desc.Width, lh = desc.Height;
+    uint32_t lw = e->cached_width, lh = e->cached_height;
     if (rect_va) {
         memcpy(&rect, guest_ptr(rect_va), sizeof(RECT));
         prect = &rect;
@@ -1405,7 +1726,7 @@ static void surf_LockRect(CPU* c) {
     HRESULT hr = s->LockRect(&nlr, prect, flags);
     if (SUCCEEDED(hr) && nlr.pBits) {
         uint32_t rows = 1u, min_row = 4u;
-        compute_surface_layout(desc.Format, lw, lh, &rows, &min_row);
+        compute_surface_layout(e->cached_fmt, lw, lh, &rows, &min_row);
         uint32_t pitch = (nlr.Pitch > 0) ? static_cast<uint32_t>(nlr.Pitch) : min_row;
         uint32_t total = pitch * rows;
         uint32_t st_va = alloc_staging_for_proxy(e, 0u, total);
@@ -1416,14 +1737,14 @@ static void surf_LockRect(CPU* c) {
         }
         /* Avoid catastrophically slow ARM64 uncached WC GPU memory readbacks on write locks */
         bool skip_readback = ((flags & (D3DLOCK_DISCARD | D3DLOCK_NOOVERWRITE)) != 0u)
-                          || (((desc.Pool == D3DPOOL_DEFAULT) || (desc.Usage & D3DUSAGE_DYNAMIC) != 0u)
+                          || (((e->cached_pool == D3DPOOL_DEFAULT) || (e->cached_usage & D3DUSAGE_DYNAMIC) != 0u)
                               && !(flags & D3DLOCK_READONLY))
-                          || (prect == nullptr && desc.Format == D3DFMT_L8 && !(flags & D3DLOCK_READONLY));
+                          || (prect == nullptr && e->cached_fmt == D3DFMT_L8 && !(flags & D3DLOCK_READONLY));
         if (!skip_readback) {
             memcpy(guest_ptr(st_va), nlr.pBits, total);
         }
         ActiveLock lk = { nlr.pBits, st_va, total, flags, true };
-        e->locks[0u] = lk;
+        store_active_lock(e, 0u, lk);
         wr32(lr_va + 0u, static_cast<uint32_t>(nlr.Pitch));
         wr32(lr_va + 4u, st_va);
         g_d3d.stats.lock_count++;
@@ -1434,14 +1755,7 @@ static void surf_UnlockRect(CPU* c) {
     ProxyEntry* e = lookup_proxy(hle_arg(c, 1));
     if (!e || !e->native_ptr) { hle_ret_stdcall(c, 1, static_cast<uint32_t>(D3DERR_INVALIDCALL)); return; }
     auto* s = static_cast<IDirect3DSurface9*>(e->native_ptr);
-    auto it = e->locks.find(0u);
-    if (it != e->locks.end() && it->second.locked) {
-        if (!(it->second.flags & D3DLOCK_READONLY) && it->second.native_bits && it->second.guest_va) {
-            memcpy(it->second.native_bits, guest_ptr(it->second.guest_va), it->second.copy_bytes);
-        }
-        release_staging_for_proxy(e, it->second.guest_va);
-        e->locks.erase(it);
-    }
+    flush_and_release_lock(e, 0u);
     hle_ret_stdcall(c, 1, static_cast<uint32_t>(s->UnlockRect()));
 }
 static void surf_GetDC(CPU* c)     { hle_ret_stdcall(c, 2, static_cast<uint32_t>(D3DERR_INVALIDCALL)); }
@@ -1532,7 +1846,8 @@ static void vol_LockBox(CPU* c) {
                           || (((desc.Pool == D3DPOOL_DEFAULT) || (desc.Usage & D3DUSAGE_DYNAMIC) != 0u)
                               && !(flags & D3DLOCK_READONLY));
         if (!skip_readback) memcpy(guest_ptr(st_va), nlb.pBits, total);
-        e->locks[0u] = { nlb.pBits, st_va, total, flags, true };
+        ActiveLock lk = { nlb.pBits, st_va, total, flags, true };
+        store_active_lock(e, 0u, lk);
         wr32(lb_va + 0u, static_cast<uint32_t>(nlb.RowPitch));
         wr32(lb_va + 4u, static_cast<uint32_t>(nlb.SlicePitch));
         wr32(lb_va + 8u, st_va);
@@ -1544,14 +1859,7 @@ static void vol_UnlockBox(CPU* c) {
     ProxyEntry* e = lookup_proxy(hle_arg(c, 1));
     if (!e || !e->native_ptr) { hle_ret_stdcall(c, 1, static_cast<uint32_t>(D3DERR_INVALIDCALL)); return; }
     auto* v = static_cast<IDirect3DVolume9*>(e->native_ptr);
-    auto it = e->locks.find(0u);
-    if (it != e->locks.end() && it->second.locked) {
-        if (!(it->second.flags & D3DLOCK_READONLY) && it->second.native_bits && it->second.guest_va) {
-            memcpy(it->second.native_bits, guest_ptr(it->second.guest_va), it->second.copy_bytes);
-        }
-        release_staging_for_proxy(e, it->second.guest_va);
-        e->locks.erase(it);
-    }
+    flush_and_release_lock(e, 0u);
     hle_ret_stdcall(c, 1, static_cast<uint32_t>(v->UnlockBox()));
 }
 
@@ -1582,11 +1890,28 @@ static void tex_LockRect(CPU* c) {
     if (!e || !e->native_ptr || !lr_va) { hle_ret_stdcall(c, 5, static_cast<uint32_t>(D3DERR_INVALIDCALL)); return; }
     auto* t = static_cast<IDirect3DTexture9*>(e->native_ptr);
 
-    D3DSURFACE_DESC desc = {};
-    t->GetLevelDesc(level, &desc);
+    uint32_t lw = 0u, lh = 0u;
+    D3DFORMAT fmt = D3DFMT_UNKNOWN;
+    D3DPOOL pool  = D3DPOOL_DEFAULT;
+    uint32_t usage = 0u;
+    if (__builtin_expect(level == 0u && e->desc_cached, 1)) {
+        lw = e->cached_width; lh = e->cached_height;
+        fmt = e->cached_fmt; pool = e->cached_pool; usage = e->cached_usage;
+    } else {
+        D3DSURFACE_DESC desc = {};
+        if (SUCCEEDED(t->GetLevelDesc(level, &desc))) {
+            lw = desc.Width; lh = desc.Height;
+            fmt = desc.Format; pool = desc.Pool; usage = desc.Usage;
+            if (level == 0u) {
+                e->cached_width  = lw;   e->cached_height = lh;
+                e->cached_fmt    = fmt;  e->cached_pool   = pool;
+                e->cached_usage  = usage;
+                e->desc_cached   = true;
+            }
+        }
+    }
     RECT rect = {};
     const RECT* prect = nullptr;
-    uint32_t lw = desc.Width, lh = desc.Height;
     if (rect_va) {
         memcpy(&rect, guest_ptr(rect_va), sizeof(RECT));
         prect = &rect;
@@ -1598,17 +1923,18 @@ static void tex_LockRect(CPU* c) {
     HRESULT hr = t->LockRect(level, &nlr, prect, flags);
     if (SUCCEEDED(hr) && nlr.pBits) {
         uint32_t rows = 1u, min_row = 4u;
-        compute_surface_layout(desc.Format, lw, lh, &rows, &min_row);
+        compute_surface_layout(fmt, lw, lh, &rows, &min_row);
         uint32_t pitch = (nlr.Pitch > 0) ? static_cast<uint32_t>(nlr.Pitch) : min_row;
         uint32_t total = pitch * rows;
         uint32_t st_va = alloc_staging_for_proxy(e, level, total);
         if (!st_va) { t->UnlockRect(level); hle_ret_stdcall(c, 5, static_cast<uint32_t>(E_OUTOFMEMORY)); return; }
         bool skip_readback = ((flags & (D3DLOCK_DISCARD | D3DLOCK_NOOVERWRITE)) != 0u)
-                          || (((desc.Pool == D3DPOOL_DEFAULT) || (desc.Usage & D3DUSAGE_DYNAMIC) != 0u)
+                          || (((pool == D3DPOOL_DEFAULT) || (usage & D3DUSAGE_DYNAMIC) != 0u)
                               && !(flags & D3DLOCK_READONLY))
-                          || (prect == nullptr && desc.Format == D3DFMT_L8 && !(flags & D3DLOCK_READONLY));
+                          || (prect == nullptr && fmt == D3DFMT_L8 && !(flags & D3DLOCK_READONLY));
         if (!skip_readback) memcpy(guest_ptr(st_va), nlr.pBits, total);
-        e->locks[level] = { nlr.pBits, st_va, total, flags, true };
+        ActiveLock lk = { nlr.pBits, st_va, total, flags, true };
+        store_active_lock(e, level, lk);
         wr32(lr_va + 0u, static_cast<uint32_t>(nlr.Pitch));
         wr32(lr_va + 4u, st_va);
         g_d3d.stats.lock_count++;
@@ -1620,14 +1946,7 @@ static void tex_UnlockRect(CPU* c) {
     uint32_t level = hle_arg(c, 2);
     if (!e || !e->native_ptr) { hle_ret_stdcall(c, 2, static_cast<uint32_t>(D3DERR_INVALIDCALL)); return; }
     auto* t = static_cast<IDirect3DTexture9*>(e->native_ptr);
-    auto it = e->locks.find(level);
-    if (it != e->locks.end() && it->second.locked) {
-        if (!(it->second.flags & D3DLOCK_READONLY) && it->second.native_bits && it->second.guest_va) {
-            memcpy(it->second.native_bits, guest_ptr(it->second.guest_va), it->second.copy_bytes);
-        }
-        release_staging_for_proxy(e, it->second.guest_va);
-        e->locks.erase(it);
-    }
+    flush_and_release_lock(e, level);
     hle_ret_stdcall(c, 2, static_cast<uint32_t>(t->UnlockRect(level)));
 }
 static void tex_AddDirtyRect(CPU* c) {
@@ -1689,7 +2008,8 @@ static void cube_LockRect(CPU* c) {
                               && !(flags & D3DLOCK_READONLY))
                           || (prect == nullptr && desc.Format == D3DFMT_L8 && !(flags & D3DLOCK_READONLY));
         if (!skip_readback) memcpy(guest_ptr(st_va), nlr.pBits, total);
-        e->locks[key] = { nlr.pBits, st_va, total, flags, true };
+        ActiveLock lk = { nlr.pBits, st_va, total, flags, true };
+        store_active_lock(e, key, lk);
         wr32(lr_va + 0u, static_cast<uint32_t>(nlr.Pitch));
         wr32(lr_va + 4u, st_va);
         g_d3d.stats.lock_count++;
@@ -1702,14 +2022,7 @@ static void cube_UnlockRect(CPU* c) {
     if (!e || !e->native_ptr) { hle_ret_stdcall(c, 3, static_cast<uint32_t>(D3DERR_INVALIDCALL)); return; }
     auto* t = static_cast<IDirect3DCubeTexture9*>(e->native_ptr);
     uint32_t key = face * 64u + level;
-    auto it = e->locks.find(key);
-    if (it != e->locks.end() && it->second.locked) {
-        if (!(it->second.flags & D3DLOCK_READONLY) && it->second.native_bits && it->second.guest_va) {
-            memcpy(it->second.native_bits, guest_ptr(it->second.guest_va), it->second.copy_bytes);
-        }
-        release_staging_for_proxy(e, it->second.guest_va);
-        e->locks.erase(it);
-    }
+    flush_and_release_lock(e, key);
     hle_ret_stdcall(c, 3, static_cast<uint32_t>(t->UnlockRect(static_cast<D3DCUBEMAP_FACES>(face), level)));
 }
 static void cube_AddDirtyRect(CPU* c) {
@@ -1766,7 +2079,8 @@ static void vtex_LockBox(CPU* c) {
                           || (((desc.Pool == D3DPOOL_DEFAULT) || (desc.Usage & D3DUSAGE_DYNAMIC) != 0u)
                               && !(flags & D3DLOCK_READONLY));
         if (!skip_readback) memcpy(guest_ptr(st_va), nlb.pBits, total);
-        e->locks[level] = { nlb.pBits, st_va, total, flags, true };
+        ActiveLock lk = { nlb.pBits, st_va, total, flags, true };
+        store_active_lock(e, level, lk);
         wr32(lb_va + 0u, static_cast<uint32_t>(nlb.RowPitch));
         wr32(lb_va + 4u, static_cast<uint32_t>(nlb.SlicePitch));
         wr32(lb_va + 8u, st_va);
@@ -1779,14 +2093,7 @@ static void vtex_UnlockBox(CPU* c) {
     uint32_t level = hle_arg(c, 2);
     if (!e || !e->native_ptr) { hle_ret_stdcall(c, 2, static_cast<uint32_t>(D3DERR_INVALIDCALL)); return; }
     auto* t = static_cast<IDirect3DVolumeTexture9*>(e->native_ptr);
-    auto it = e->locks.find(level);
-    if (it != e->locks.end() && it->second.locked) {
-        if (!(it->second.flags & D3DLOCK_READONLY) && it->second.native_bits && it->second.guest_va) {
-            memcpy(it->second.native_bits, guest_ptr(it->second.guest_va), it->second.copy_bytes);
-        }
-        release_staging_for_proxy(e, it->second.guest_va);
-        e->locks.erase(it);
-    }
+    flush_and_release_lock(e, level);
     hle_ret_stdcall(c, 2, static_cast<uint32_t>(t->UnlockBox(level)));
 }
 static void vtex_AddDirtyBox(CPU* c) {
@@ -1804,29 +2111,34 @@ static void vb_Lock(CPU* c) {
     uint32_t off = hle_arg(c, 2), sz = hle_arg(c, 3), pp = hle_arg(c, 4), flags = hle_arg(c, 5);
     if (!e || !e->native_ptr || !pp) { hle_ret_stdcall(c, 5, static_cast<uint32_t>(D3DERR_INVALIDCALL)); return; }
     auto* vb = static_cast<IDirect3DVertexBuffer9*>(e->native_ptr);
+    if (!e->desc_cached) {
+        D3DVERTEXBUFFER_DESC d = {};
+        if (SUCCEEDED(vb->GetDesc(&d))) {
+            e->cached_size  = d.Size;
+            e->cached_usage = d.Usage;
+            e->cached_pool  = d.Pool;
+            e->desc_cached  = true;
+        }
+    }
     uint32_t copy_sz = sz;
     if (copy_sz == 0u) {
-        D3DVERTEXBUFFER_DESC d = {};
-        vb->GetDesc(&d);
-        copy_sz = (d.Size > off) ? (d.Size - off) : d.Size;
+        copy_sz = (e->cached_size > off) ? (e->cached_size - off) : e->cached_size;
     }
     void* nptr = nullptr;
     HRESULT hr = vb->Lock(off, sz, &nptr, flags);
     if (SUCCEEDED(hr) && nptr) {
-        uint32_t st_va = alloc_staging_for_proxy(e, 0u, copy_sz);
+        g_vb_lock_epoch.fetch_add(1u, std::memory_order_release);
+        uint32_t st_va = alloc_staging_for_proxy(e, 0u, copy_sz, e->cached_size);
         if (!st_va) { vb->Unlock(); hle_ret_stdcall(c, 5, static_cast<uint32_t>(E_OUTOFMEMORY)); return; }
-        bool skip_readback = ((flags & (D3DLOCK_DISCARD | D3DLOCK_NOOVERWRITE)) != 0u);
-        if (!skip_readback && !(flags & D3DLOCK_READONLY)) {
-            D3DVERTEXBUFFER_DESC vd = {};
-            if (SUCCEEDED(vb->GetDesc(&vd)) &&
-                (vd.Pool == D3DPOOL_DEFAULT || (vd.Usage & D3DUSAGE_DYNAMIC) != 0u)) {
-                skip_readback = true;
-            }
-        }
+        bool skip_readback = ((flags & (D3DLOCK_DISCARD | D3DLOCK_NOOVERWRITE)) != 0u)
+                          || (!(flags & D3DLOCK_READONLY) &&
+                              (e->fresh_buffer || e->cached_pool == D3DPOOL_DEFAULT ||
+                               (e->cached_usage & D3DUSAGE_DYNAMIC) != 0u));
         if (!skip_readback) {
             memcpy(guest_ptr(st_va), nptr, copy_sz);
         }
-        e->locks[0u] = { nptr, st_va, copy_sz, flags, true };
+        ActiveLock lk = { nptr, st_va, copy_sz, flags, true };
+        store_active_lock(e, 0u, lk);
         wr32(pp, st_va);
         g_d3d.stats.lock_count++;
     } else if (pp) {
@@ -1838,14 +2150,8 @@ static void vb_Unlock(CPU* c) {
     ProxyEntry* e = lookup_proxy(hle_arg(c, 1));
     if (!e || !e->native_ptr) { hle_ret_stdcall(c, 1, static_cast<uint32_t>(D3DERR_INVALIDCALL)); return; }
     auto* vb = static_cast<IDirect3DVertexBuffer9*>(e->native_ptr);
-    auto it = e->locks.find(0u);
-    if (it != e->locks.end() && it->second.locked) {
-        if (!(it->second.flags & D3DLOCK_READONLY) && it->second.native_bits && it->second.guest_va) {
-            memcpy(it->second.native_bits, guest_ptr(it->second.guest_va), it->second.copy_bytes);
-        }
-        release_staging_for_proxy(e, it->second.guest_va);
-        e->locks.erase(it);
-    }
+    if (e->fresh_buffer && !(e->lock0.flags & D3DLOCK_READONLY)) e->fresh_buffer = false;
+    flush_and_release_lock(e, 0u);
     hle_ret_stdcall(c, 1, static_cast<uint32_t>(vb->Unlock()));
 }
 static void vb_GetDesc(CPU* c) {
@@ -1863,29 +2169,34 @@ static void ib_Lock(CPU* c) {
     uint32_t off = hle_arg(c, 2), sz = hle_arg(c, 3), pp = hle_arg(c, 4), flags = hle_arg(c, 5);
     if (!e || !e->native_ptr || !pp) { hle_ret_stdcall(c, 5, static_cast<uint32_t>(D3DERR_INVALIDCALL)); return; }
     auto* ib = static_cast<IDirect3DIndexBuffer9*>(e->native_ptr);
+    if (!e->desc_cached) {
+        D3DINDEXBUFFER_DESC d = {};
+        if (SUCCEEDED(ib->GetDesc(&d))) {
+            e->cached_size  = d.Size;
+            e->cached_usage = d.Usage;
+            e->cached_pool  = d.Pool;
+            e->cached_fmt   = d.Format;
+            e->desc_cached  = true;
+        }
+    }
     uint32_t copy_sz = sz;
     if (copy_sz == 0u) {
-        D3DINDEXBUFFER_DESC d = {};
-        ib->GetDesc(&d);
-        copy_sz = (d.Size > off) ? (d.Size - off) : d.Size;
+        copy_sz = (e->cached_size > off) ? (e->cached_size - off) : e->cached_size;
     }
     void* nptr = nullptr;
     HRESULT hr = ib->Lock(off, sz, &nptr, flags);
     if (SUCCEEDED(hr) && nptr) {
-        uint32_t st_va = alloc_staging_for_proxy(e, 0u, copy_sz);
+        uint32_t st_va = alloc_staging_for_proxy(e, 0u, copy_sz, e->cached_size);
         if (!st_va) { ib->Unlock(); hle_ret_stdcall(c, 5, static_cast<uint32_t>(E_OUTOFMEMORY)); return; }
-        bool skip_readback = ((flags & (D3DLOCK_DISCARD | D3DLOCK_NOOVERWRITE)) != 0u);
-        if (!skip_readback && !(flags & D3DLOCK_READONLY)) {
-            D3DINDEXBUFFER_DESC id = {};
-            if (SUCCEEDED(ib->GetDesc(&id)) &&
-                (id.Pool == D3DPOOL_DEFAULT || (id.Usage & D3DUSAGE_DYNAMIC) != 0u)) {
-                skip_readback = true;
-            }
-        }
+        bool skip_readback = ((flags & (D3DLOCK_DISCARD | D3DLOCK_NOOVERWRITE)) != 0u)
+                          || (!(flags & D3DLOCK_READONLY) &&
+                              (e->fresh_buffer || e->cached_pool == D3DPOOL_DEFAULT ||
+                               (e->cached_usage & D3DUSAGE_DYNAMIC) != 0u));
         if (!skip_readback) {
             memcpy(guest_ptr(st_va), nptr, copy_sz);
         }
-        e->locks[0u] = { nptr, st_va, copy_sz, flags, true };
+        ActiveLock lk = { nptr, st_va, copy_sz, flags, true };
+        store_active_lock(e, 0u, lk);
         wr32(pp, st_va);
         g_d3d.stats.lock_count++;
     } else if (pp) {
@@ -1897,14 +2208,8 @@ static void ib_Unlock(CPU* c) {
     ProxyEntry* e = lookup_proxy(hle_arg(c, 1));
     if (!e || !e->native_ptr) { hle_ret_stdcall(c, 1, static_cast<uint32_t>(D3DERR_INVALIDCALL)); return; }
     auto* ib = static_cast<IDirect3DIndexBuffer9*>(e->native_ptr);
-    auto it = e->locks.find(0u);
-    if (it != e->locks.end() && it->second.locked) {
-        if (!(it->second.flags & D3DLOCK_READONLY) && it->second.native_bits && it->second.guest_va) {
-            memcpy(it->second.native_bits, guest_ptr(it->second.guest_va), it->second.copy_bytes);
-        }
-        release_staging_for_proxy(e, it->second.guest_va);
-        e->locks.erase(it);
-    }
+    if (e->fresh_buffer && !(e->lock0.flags & D3DLOCK_READONLY)) e->fresh_buffer = false;
+    flush_and_release_lock(e, 0u);
     hle_ret_stdcall(c, 1, static_cast<uint32_t>(ib->Unlock()));
 }
 static void ib_GetDesc(CPU* c) {
@@ -1985,7 +2290,14 @@ static void sb_Capture(CPU* c) {
 }
 static void sb_Apply(CPU* c) {
     auto* s = unwrap<IDirect3DStateBlock9>(hle_arg(c, 1));
-    hle_ret_stdcall(c, 1, s ? static_cast<uint32_t>(s->Apply()) : static_cast<uint32_t>(D3DERR_INVALIDCALL));
+    HRESULT hr = s ? s->Apply() : D3DERR_INVALIDCALL;
+    /* StateBlock::Apply mutates device state inside DXVK: invalidate shadow cache! */
+    if (g_dev_state_owner.load(std::memory_order_acquire) == current_thread_token()) {
+        g_dev_state.invalidate_all();
+    } else {
+        dev_state_invalidate_global(false);
+    }
+    hle_ret_stdcall(c, 1, static_cast<uint32_t>(hr));
 }
 
 static void q_GetDevice(CPU* c) {
@@ -2010,13 +2322,31 @@ static void q_Issue(CPU* c) {
 }
 /* [PERF] time the guest spends re-polling a query that is not ready yet (S_FALSE),
  * i.e. the render thread waiting for the GPU; measured from the first S_FALSE on a
- * query to its next non-S_FALSE result on the same thread. */
+ * query to its next non-S_FALSE result on the same thread. Stored in ProxyLookupCache
+ * (indexed via TPIDR_EL0 on AArch64) so q_GetData has zero dynamic tlsdesc overhead. */
 static std::atomic<uint64_t> g_query_wait_us{0};
 static std::atomic<uint32_t> g_query_wait_polls{0};
-static thread_local IDirect3DQuery9* t_poll_query    = nullptr;
-static thread_local uint64_t         t_poll_start_us = 0u;
-static thread_local uint32_t         t_poll_count    = 0u;
 static uint64_t bridge_now_us() {
+#if !defined(_WIN32) && defined(__aarch64__)
+    static std::atomic<uint64_t> s_freq{0u};
+    static uint64_t              s_us_mult = 0u;
+    uint64_t f = s_freq.load(std::memory_order_acquire);
+    if (__builtin_expect(f == 0u, 0)) {
+        __asm__ __volatile__("mrs %0, cntfrq_el0" : "=r"(f));
+        if (f >= 1000ull) {
+            s_us_mult = static_cast<uint64_t>((((static_cast<__uint128_t>(1000000ull) << 32) + (f >> 1)) / f));
+            s_freq.store(f, std::memory_order_release);
+        } else {
+            f = 1u;
+            s_freq.store(1u, std::memory_order_release);
+        }
+    }
+    if (__builtin_expect(f > 1u, 1)) {
+        uint64_t cnt = 0u;
+        __asm__ __volatile__("isb\n\tmrs %0, cntvct_el0" : "=r"(cnt));
+        return static_cast<uint64_t>((static_cast<__uint128_t>(cnt) * s_us_mult) >> 32);
+    }
+#endif
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count());
 }
@@ -2024,26 +2354,29 @@ static void q_GetData(CPU* c) {
     auto* q = unwrap<IDirect3DQuery9>(hle_arg(c, 1));
     uint32_t data_va = hle_arg(c, 2), sz = hle_arg(c, 3), fl = hle_arg(c, 4);
     HRESULT hr = q ? q->GetData(data_va ? guest_ptr(data_va) : nullptr, sz, fl) : D3DERR_INVALIDCALL;
-    if (hr == S_FALSE) {
+    ProxyLookupCache* pc = proxy_lcache_mine();
+    if (__builtin_expect(hr == S_FALSE, 0)) {
         g_query_wait_polls.fetch_add(1u, std::memory_order_relaxed);
-        if (t_poll_query != q) {
-            t_poll_query    = q;
-            t_poll_start_us = bridge_now_us();
-            t_poll_count    = 0u;
-        }
+        if (pc) {
+            if (pc->poll_query != q) {
+                pc->poll_query    = q;
+                pc->poll_start_us = bridge_now_us();
+                pc->poll_count    = 0u;
+            }
 #ifndef _WIN32   /* Windows sleeps >= ~1 ms (timer resolution): keep host runs as they were */
-        else if (++t_poll_count >= 64u) {
-            /* UE3 spins on GetData until the GPU answers: up to ~7M polls/s, the
-             * rendering thread at 99% in GPU-bound scenes, heating the big cores
-             * into thermal throttling. Past 64 back-to-back misses on the same
-             * query, give the core away for ~50 us per poll; the result is
-             * unchanged and arrives at most one short sleep later. */
-            std::this_thread::sleep_for(std::chrono::microseconds(50));
-        }
+            else if (++pc->poll_count >= 64u) {
+                /* UE3 spins on GetData until the GPU answers: up to ~7M polls/s, the
+                 * rendering thread at 99% in GPU-bound scenes, heating the big cores
+                 * into thermal throttling. Past 64 back-to-back misses on the same
+                 * query, give the core away for ~50 us per poll; the result is
+                 * unchanged and arrives at most one short sleep later. */
+                std::this_thread::sleep_for(std::chrono::microseconds(50));
+            }
 #endif
-    } else if (q && t_poll_query == q) {
-        g_query_wait_us.fetch_add(bridge_now_us() - t_poll_start_us, std::memory_order_relaxed);
-        t_poll_query = nullptr;
+        }
+    } else if (__builtin_expect(q && pc && pc->poll_query == q, 0)) {
+        g_query_wait_us.fetch_add(bridge_now_us() - pc->poll_start_us, std::memory_order_relaxed);
+        pc->poll_query = nullptr;
     }
     hle_ret_stdcall(c, 4, static_cast<uint32_t>(hr));
 }
@@ -2153,12 +2486,13 @@ static void dev_GetNumberOfSwapChains(CPU* c) {
     hle_ret_stdcall(c, 1, d ? d->GetNumberOfSwapChains() : 1u);
 }
 static void dev_Reset(CPU* c) {
-    auto* d = unwrap<IDirect3DDevice9>(hle_arg(c, 1));
+    auto* d = unwrap_device(hle_arg(c, 1));
     uint32_t pp_va = hle_arg(c, 2);
     if (!d || !pp_va) { hle_ret_stdcall(c, 2, static_cast<uint32_t>(D3DERR_INVALIDCALL)); return; }
     D3DPRESENT_PARAMETERS pp = {};
     uint32_t gh = 0u;
     read_pp_from_guest(pp_va, &pp, &gh);
+    dev_state_invalidate_global(true);
     HRESULT hr = d->Reset(&pp);
     if (SUCCEEDED(hr)) {
         write_pp_to_guest(pp_va, pp, gh);
@@ -2183,7 +2517,7 @@ __attribute__((unused)) static void note_present_time_us(uint64_t us) {
 }
 
 static void dev_Present(CPU* c) {
-    auto* d = unwrap<IDirect3DDevice9>(hle_arg(c, 1));
+    auto* d = unwrap_device(hle_arg(c, 1));
     uint32_t sr = hle_arg(c, 2), dr = hle_arg(c, 3), dst_w = hle_arg(c, 4);
     if (!d) { hle_ret_stdcall(c, 5, static_cast<uint32_t>(D3DERR_INVALIDCALL)); return; }
 
@@ -2240,15 +2574,15 @@ static void dev_Present(CPU* c) {
                       : nullptr;
             (void)dst_w;
             (void)dr;
-            auto t0 = std::chrono::steady_clock::now();
+            uint64_t t0_us = bridge_now_us();
             hr = d->Present(
                 sr ? reinterpret_cast<const RECT*>(guest_ptr(sr)) : nullptr,
                 nullptr,
                 hw, nullptr);
-            auto dt_us = std::chrono::duration_cast<std::chrono::microseconds>(
-                std::chrono::steady_clock::now() - t0).count();
-            note_present_time_us(dt_us > 0 ? static_cast<uint64_t>(dt_us) : 0u);
-            long long dt_ms = static_cast<long long>(dt_us / 1000);
+            uint64_t t1_us = bridge_now_us();
+            uint64_t dt_us = (t1_us >= t0_us) ? (t1_us - t0_us) : 0u;
+            note_present_time_us(dt_us);
+            long long dt_ms = static_cast<long long>(dt_us / 1000u);
             if (dt_ms >= 2000) {
                 dmc_hle_log("D3D9", "WARN: Present #%u took %lld ms (hr=0x%08X)",
                             pnum, static_cast<long long>(dt_ms), static_cast<uint32_t>(hr));
@@ -2317,16 +2651,29 @@ static void dev_GetGammaRamp(CPU* c) {
     hle_ret_stdcall(c, 3, 0u);
 }
 static void dev_CreateTexture(CPU* c) {
-    auto* d = unwrap<IDirect3DDevice9>(hle_arg(c, 1));
+    auto* d = unwrap_device(hle_arg(c, 1));
+    uint32_t w = hle_arg(c, 2), h = hle_arg(c, 3), levels = hle_arg(c, 4), usage = hle_arg(c, 5);
+    auto fmt = static_cast<D3DFORMAT>(hle_arg(c, 6));
+    auto pool = static_cast<D3DPOOL>(hle_arg(c, 7));
     uint32_t pp = hle_arg(c, 8);
     if (pp) wr32(pp, 0u);
     if (!d || !pp) { hle_ret_stdcall(c, 9, static_cast<uint32_t>(D3DERR_INVALIDCALL)); return; }
     IDirect3DTexture9* t = nullptr;
-    HRESULT hr = d->CreateTexture(
-        hle_arg(c, 2), hle_arg(c, 3), hle_arg(c, 4), hle_arg(c, 5),
-        static_cast<D3DFORMAT>(hle_arg(c, 6)), static_cast<D3DPOOL>(hle_arg(c, 7)), &t, nullptr);
+    HRESULT hr = d->CreateTexture(w, h, levels, usage, fmt, pool, &t, nullptr);
     if (SUCCEEDED(hr) && t) {
-        wr32(pp, wrap_new_native_iface(t, IFACE_TEXTURE));
+        uint32_t gva = wrap_new_native_iface(t, IFACE_TEXTURE);
+        if (gva && w > 0u && h > 0u) {
+            ProxyEntry* pe = lookup_proxy(gva);
+            if (pe) {
+                pe->cached_width  = w;
+                pe->cached_height = h;
+                pe->cached_usage  = usage;
+                pe->cached_fmt    = fmt;
+                pe->cached_pool   = pool;
+                pe->desc_cached   = true;
+            }
+        }
+        wr32(pp, gva);
         g_d3d.stats.textures_created++;
     }
     hle_ret_stdcall(c, 9, static_cast<uint32_t>(hr));
@@ -2362,30 +2709,55 @@ static void dev_CreateCubeTexture(CPU* c) {
     hle_ret_stdcall(c, 8, static_cast<uint32_t>(hr));
 }
 static void dev_CreateVertexBuffer(CPU* c) {
-    auto* d = unwrap<IDirect3DDevice9>(hle_arg(c, 1));
+    auto* d = unwrap_device(hle_arg(c, 1));
+    uint32_t len = hle_arg(c, 2), usage = hle_arg(c, 3), fvf = hle_arg(c, 4);
+    auto pool = static_cast<D3DPOOL>(hle_arg(c, 5));
     uint32_t pp = hle_arg(c, 6);
     if (pp) wr32(pp, 0u);
     if (!d || !pp) { hle_ret_stdcall(c, 7, static_cast<uint32_t>(D3DERR_INVALIDCALL)); return; }
     IDirect3DVertexBuffer9* vb = nullptr;
-    HRESULT hr = d->CreateVertexBuffer(
-        hle_arg(c, 2), hle_arg(c, 3), hle_arg(c, 4), static_cast<D3DPOOL>(hle_arg(c, 5)), &vb, nullptr);
+    HRESULT hr = d->CreateVertexBuffer(len, usage, fvf, pool, &vb, nullptr);
     if (SUCCEEDED(hr) && vb) {
-        wr32(pp, wrap_new_native_iface(vb, IFACE_VERTEXBUFFER));
+        uint32_t gva = wrap_new_native_iface(vb, IFACE_VERTEXBUFFER);
+        if (gva && len > 0u) {
+            ProxyEntry* pe = lookup_proxy(gva);
+            if (pe) {
+                pe->cached_size  = len;
+                pe->cached_usage = usage;
+                pe->cached_pool  = pool;
+                pe->desc_cached  = true;
+                pe->fresh_buffer = true;
+            }
+        }
+        wr32(pp, gva);
         g_d3d.stats.vb_created++;
     }
     hle_ret_stdcall(c, 7, static_cast<uint32_t>(hr));
 }
 static void dev_CreateIndexBuffer(CPU* c) {
-    auto* d = unwrap<IDirect3DDevice9>(hle_arg(c, 1));
+    auto* d = unwrap_device(hle_arg(c, 1));
+    uint32_t len = hle_arg(c, 2), usage = hle_arg(c, 3);
+    auto fmt = static_cast<D3DFORMAT>(hle_arg(c, 4));
+    auto pool = static_cast<D3DPOOL>(hle_arg(c, 5));
     uint32_t pp = hle_arg(c, 6);
     if (pp) wr32(pp, 0u);
     if (!d || !pp) { hle_ret_stdcall(c, 7, static_cast<uint32_t>(D3DERR_INVALIDCALL)); return; }
     IDirect3DIndexBuffer9* ib = nullptr;
-    HRESULT hr = d->CreateIndexBuffer(
-        hle_arg(c, 2), hle_arg(c, 3), static_cast<D3DFORMAT>(hle_arg(c, 4)),
-        static_cast<D3DPOOL>(hle_arg(c, 5)), &ib, nullptr);
+    HRESULT hr = d->CreateIndexBuffer(len, usage, fmt, pool, &ib, nullptr);
     if (SUCCEEDED(hr) && ib) {
-        wr32(pp, wrap_new_native_iface(ib, IFACE_INDEXBUFFER));
+        uint32_t gva = wrap_new_native_iface(ib, IFACE_INDEXBUFFER);
+        if (gva && len > 0u) {
+            ProxyEntry* pe = lookup_proxy(gva);
+            if (pe) {
+                pe->cached_size  = len;
+                pe->cached_usage = usage;
+                pe->cached_fmt   = fmt;
+                pe->cached_pool  = pool;
+                pe->desc_cached  = true;
+                pe->fresh_buffer = true;
+            }
+        }
+        wr32(pp, gva);
         g_d3d.stats.ib_created++;
     }
     hle_ret_stdcall(c, 7, static_cast<uint32_t>(hr));
@@ -2488,13 +2860,13 @@ static void dev_CreateOffscreenPlainSurface(CPU* c) {
     hle_ret_stdcall(c, 7, static_cast<uint32_t>(hr));
 }
 static void dev_SetRenderTarget(CPU* c) {
-    auto* d = unwrap<IDirect3DDevice9>(hle_arg(c, 1));
+    auto* d = unwrap_device(hle_arg(c, 1));
     auto* s = unwrap<IDirect3DSurface9>(hle_arg(c, 3));
     HRESULT hr = d ? d->SetRenderTarget(hle_arg(c, 2), s) : D3DERR_INVALIDCALL;
     hle_ret_stdcall(c, 3, static_cast<uint32_t>(hr));
 }
 static void dev_GetRenderTarget(CPU* c) {
-    auto* d = unwrap<IDirect3DDevice9>(hle_arg(c, 1));
+    auto* d = unwrap_device(hle_arg(c, 1));
     uint32_t pp = hle_arg(c, 3);
     IDirect3DSurface9* s = nullptr;
     HRESULT hr = (d && pp) ? d->GetRenderTarget(hle_arg(c, 2), &s) : D3DERR_INVALIDCALL;
@@ -2502,13 +2874,13 @@ static void dev_GetRenderTarget(CPU* c) {
     hle_ret_stdcall(c, 3, static_cast<uint32_t>(hr));
 }
 static void dev_SetDepthStencilSurface(CPU* c) {
-    auto* d = unwrap<IDirect3DDevice9>(hle_arg(c, 1));
+    auto* d = unwrap_device(hle_arg(c, 1));
     auto* s = unwrap<IDirect3DSurface9>(hle_arg(c, 2));
     HRESULT hr = d ? d->SetDepthStencilSurface(s) : D3DERR_INVALIDCALL;
     hle_ret_stdcall(c, 2, static_cast<uint32_t>(hr));
 }
 static void dev_GetDepthStencilSurface(CPU* c) {
-    auto* d = unwrap<IDirect3DDevice9>(hle_arg(c, 1));
+    auto* d = unwrap_device(hle_arg(c, 1));
     uint32_t pp = hle_arg(c, 2);
     IDirect3DSurface9* s = nullptr;
     HRESULT hr = (d && pp) ? d->GetDepthStencilSurface(&s) : D3DERR_INVALIDCALL;
@@ -2516,15 +2888,26 @@ static void dev_GetDepthStencilSurface(CPU* c) {
     hle_ret_stdcall(c, 2, static_cast<uint32_t>(hr));
 }
 static void dev_BeginScene(CPU* c) {
-    auto* d = unwrap<IDirect3DDevice9>(hle_arg(c, 1));
+    uint32_t dev_gva = hle_arg(c, 1);
+    auto* d = unwrap_device(dev_gva);
+    if (d && dev_gva == g_fast_dev_gva.load(std::memory_order_relaxed)) {
+        uintptr_t self = current_thread_token();
+        if (__builtin_expect(g_dev_state_owner.load(std::memory_order_relaxed) != self, 0)) {
+            std::lock_guard<std::mutex> lk(g_d3d.mutex);
+            if (!g_dev_state.recording) {
+                g_dev_state.invalidate_all();
+                g_dev_state_owner.store(self, std::memory_order_release);
+            }
+        }
+    }
     hle_ret_stdcall(c, 1, d ? static_cast<uint32_t>(d->BeginScene()) : static_cast<uint32_t>(D3DERR_INVALIDCALL));
 }
 static void dev_EndScene(CPU* c) {
-    auto* d = unwrap<IDirect3DDevice9>(hle_arg(c, 1));
+    auto* d = unwrap_device(hle_arg(c, 1));
     hle_ret_stdcall(c, 1, d ? static_cast<uint32_t>(d->EndScene()) : static_cast<uint32_t>(D3DERR_INVALIDCALL));
 }
 static void dev_Clear(CPU* c) {
-    auto* d = unwrap<IDirect3DDevice9>(hle_arg(c, 1));
+    auto* d = unwrap_device(hle_arg(c, 1));
     uint32_t cnt = hle_arg(c, 2), rva = hle_arg(c, 3), fl = hle_arg(c, 4), col = hle_arg(c, 5);
     float z = hle_argf(c, 6);
     uint32_t st = hle_arg(c, 7);
@@ -2553,12 +2936,12 @@ static void dev_MultiplyTransform(CPU* c) {
     hle_ret_stdcall(c, 3, static_cast<uint32_t>(hr));
 }
 static void dev_SetViewport(CPU* c) {
-    auto* d = unwrap<IDirect3DDevice9>(hle_arg(c, 1));
+    auto* d = unwrap_device(hle_arg(c, 1));
     uint32_t vp = hle_arg(c, 2);
-    if (d && vp) {
+    if (__builtin_expect(d && vp, 1)) {
         static uint32_t s_vp_logs = 0u;
-        const auto* v = reinterpret_cast<const D3DVIEWPORT9*>(guest_ptr(vp));
-        if (s_vp_logs < 12u) {
+        if (__builtin_expect(s_vp_logs < 12u, 0)) {
+            const auto* v = reinterpret_cast<const D3DVIEWPORT9*>(guest_ptr(vp));
             s_vp_logs++;
             dmc_hle_log("D3D9", "SetViewport #%u: (%u,%u %ux%u)", s_vp_logs, v->X, v->Y, v->Width, v->Height);
         }
@@ -2622,12 +3005,31 @@ static void dev_GetClipPlane(CPU* c) {
     hle_ret_stdcall(c, 3, static_cast<uint32_t>(hr));
 }
 static void dev_SetRenderState(CPU* c) {
-    auto* d = unwrap<IDirect3DDevice9>(hle_arg(c, 1));
-    HRESULT hr = d ? d->SetRenderState(static_cast<D3DRENDERSTATETYPE>(hle_arg(c, 2)), hle_arg(c, 3)) : D3DERR_INVALIDCALL;
+    uint32_t dev_gva = hle_arg(c, 1);
+    uint32_t state   = hle_arg(c, 2);
+    DWORD    val     = hle_arg(c, 3);
+    auto* d = unwrap_device(dev_gva);
+    if (!d) { hle_ret_stdcall(c, 3, static_cast<uint32_t>(D3DERR_INVALIDCALL)); return; }
+    bool can_cache = dev_state_can_use(dev_gva) &&
+                     state >= 7u && state <= 255u &&
+                     state != static_cast<uint32_t>(D3DRS_POINTSIZE) &&
+                     state != static_cast<uint32_t>(D3DRS_ADAPTIVETESS_Y);
+    if (can_cache) {
+        uint64_t mask = 1ull << (state & 63u);
+        if ((g_dev_state.rs_valid[state >> 6] & mask) != 0ull && g_dev_state.rs_val[state] == val) {
+            hle_ret_stdcall(c, 3, static_cast<uint32_t>(D3D_OK));
+            return;
+        }
+    }
+    HRESULT hr = d->SetRenderState(static_cast<D3DRENDERSTATETYPE>(state), val);
+    if (can_cache && SUCCEEDED(hr)) {
+        g_dev_state.rs_val[state] = val;
+        g_dev_state.rs_valid[state >> 6] |= (1ull << (state & 63u));
+    }
     hle_ret_stdcall(c, 3, static_cast<uint32_t>(hr));
 }
 static void dev_GetRenderState(CPU* c) {
-    auto* d = unwrap<IDirect3DDevice9>(hle_arg(c, 1));
+    auto* d = unwrap_device(hle_arg(c, 1));
     uint32_t out = hle_arg(c, 3);
     DWORD v = 0;
     HRESULT hr = (d && out) ? d->GetRenderState(static_cast<D3DRENDERSTATETYPE>(hle_arg(c, 2)), &v) : D3DERR_INVALIDCALL;
@@ -2635,7 +3037,7 @@ static void dev_GetRenderState(CPU* c) {
     hle_ret_stdcall(c, 3, static_cast<uint32_t>(hr));
 }
 static void dev_CreateStateBlock(CPU* c) {
-    auto* d = unwrap<IDirect3DDevice9>(hle_arg(c, 1));
+    auto* d = unwrap_device(hle_arg(c, 1));
     uint32_t pp = hle_arg(c, 3);
     IDirect3DStateBlock9* sb = nullptr;
     HRESULT hr = (d && pp) ? d->CreateStateBlock(static_cast<D3DSTATEBLOCKTYPE>(hle_arg(c, 2)), &sb) : D3DERR_INVALIDCALL;
@@ -2644,14 +3046,23 @@ static void dev_CreateStateBlock(CPU* c) {
     hle_ret_stdcall(c, 3, static_cast<uint32_t>(hr));
 }
 static void dev_BeginStateBlock(CPU* c) {
-    auto* d = unwrap<IDirect3DDevice9>(hle_arg(c, 1));
-    hle_ret_stdcall(c, 1, d ? static_cast<uint32_t>(d->BeginStateBlock()) : static_cast<uint32_t>(D3DERR_INVALIDCALL));
+    auto* d = unwrap_device(hle_arg(c, 1));
+    HRESULT hr = d ? d->BeginStateBlock() : D3DERR_INVALIDCALL;
+    if (SUCCEEDED(hr)) {
+        std::lock_guard<std::mutex> lk(g_d3d.mutex);
+        g_dev_state.recording = true;
+    }
+    hle_ret_stdcall(c, 1, static_cast<uint32_t>(hr));
 }
 static void dev_EndStateBlock(CPU* c) {
-    auto* d = unwrap<IDirect3DDevice9>(hle_arg(c, 1));
+    auto* d = unwrap_device(hle_arg(c, 1));
     uint32_t pp = hle_arg(c, 2);
     IDirect3DStateBlock9* sb = nullptr;
     HRESULT hr = (d && pp) ? d->EndStateBlock(&sb) : D3DERR_INVALIDCALL;
+    if (SUCCEEDED(hr)) {
+        std::lock_guard<std::mutex> lk(g_d3d.mutex);
+        g_dev_state.recording = false;
+    }
     if (pp) wr32(pp, (SUCCEEDED(hr) && sb) ? wrap_new_native_iface(sb, IFACE_STATEBLOCK) : 0u);
     if (SUCCEEDED(hr)) g_d3d.stats.stateblocks_created++;
     hle_ret_stdcall(c, 2, static_cast<uint32_t>(hr));
@@ -2677,13 +3088,32 @@ static void dev_GetTexture(CPU* c) {
     hle_ret_stdcall(c, 3, static_cast<uint32_t>(hr));
 }
 static void dev_SetTexture(CPU* c) {
-    auto* d = unwrap<IDirect3DDevice9>(hle_arg(c, 1));
-    auto* t = unwrap<IDirect3DBaseTexture9>(hle_arg(c, 3));
-    HRESULT hr = d ? d->SetTexture(hle_arg(c, 2), t) : D3DERR_INVALIDCALL;
+    uint32_t dev_gva = hle_arg(c, 1);
+    uint32_t stage   = hle_arg(c, 2);
+    uint32_t tex_gva = hle_arg(c, 3);
+    auto* d = unwrap_device(dev_gva);
+    if (!d) { hle_ret_stdcall(c, 3, static_cast<uint32_t>(D3DERR_INVALIDCALL)); return; }
+    int sidx = remap_sampler_idx(stage);
+    bool can_cache = (sidx >= 0) && dev_state_can_use(dev_gva);
+    ProxyEntry* pe = nullptr;
+    IDirect3DBaseTexture9* t = nullptr;
+    uint64_t epoch = 0u;
+    if (can_cache) {
+        if (bound_obj_is_redundant<IDirect3DBaseTexture9>(g_dev_state.tex[sidx], tex_gva, &pe, &t, &epoch)) {
+            hle_ret_stdcall(c, 3, static_cast<uint32_t>(D3D_OK));
+            return;
+        }
+    } else if (tex_gva) {
+        t = unwrap<IDirect3DBaseTexture9>(tex_gva);
+    }
+    HRESULT hr = d->SetTexture(stage, t);
+    if (can_cache && SUCCEEDED(hr)) {
+        bound_obj_record(g_dev_state.tex[sidx], tex_gva, pe, t, epoch);
+    }
     hle_ret_stdcall(c, 3, static_cast<uint32_t>(hr));
 }
 static void dev_GetTextureStageState(CPU* c) {
-    auto* d = unwrap<IDirect3DDevice9>(hle_arg(c, 1));
+    auto* d = unwrap_device(hle_arg(c, 1));
     uint32_t out = hle_arg(c, 4);
     DWORD v = 0;
     HRESULT hr = (d && out) ? d->GetTextureStageState(hle_arg(c, 2), static_cast<D3DTEXTURESTAGESTATETYPE>(hle_arg(c, 3)), &v) : D3DERR_INVALIDCALL;
@@ -2691,12 +3121,29 @@ static void dev_GetTextureStageState(CPU* c) {
     hle_ret_stdcall(c, 4, static_cast<uint32_t>(hr));
 }
 static void dev_SetTextureStageState(CPU* c) {
-    auto* d = unwrap<IDirect3DDevice9>(hle_arg(c, 1));
-    HRESULT hr = d ? d->SetTextureStageState(hle_arg(c, 2), static_cast<D3DTEXTURESTAGESTATETYPE>(hle_arg(c, 3)), hle_arg(c, 4)) : D3DERR_INVALIDCALL;
+    uint32_t dev_gva = hle_arg(c, 1);
+    uint32_t stage   = hle_arg(c, 2);
+    uint32_t type    = hle_arg(c, 3);
+    DWORD    val     = hle_arg(c, 4);
+    auto* d = unwrap_device(dev_gva);
+    if (!d) { hle_ret_stdcall(c, 4, static_cast<uint32_t>(D3DERR_INVALIDCALL)); return; }
+    bool can_cache = (stage < 8u && type >= 1u && type <= 32u) && dev_state_can_use(dev_gva);
+    if (can_cache) {
+        uint64_t mask = 1ull << type;
+        if ((g_dev_state.tss_valid[stage] & mask) != 0ull && g_dev_state.tss_val[stage][type] == val) {
+            hle_ret_stdcall(c, 4, static_cast<uint32_t>(D3D_OK));
+            return;
+        }
+    }
+    HRESULT hr = d->SetTextureStageState(stage, static_cast<D3DTEXTURESTAGESTATETYPE>(type), val);
+    if (can_cache && SUCCEEDED(hr)) {
+        g_dev_state.tss_val[stage][type] = val;
+        g_dev_state.tss_valid[stage] |= (1ull << type);
+    }
     hle_ret_stdcall(c, 4, static_cast<uint32_t>(hr));
 }
 static void dev_GetSamplerState(CPU* c) {
-    auto* d = unwrap<IDirect3DDevice9>(hle_arg(c, 1));
+    auto* d = unwrap_device(hle_arg(c, 1));
     uint32_t out = hle_arg(c, 4);
     DWORD v = 0;
     HRESULT hr = (d && out) ? d->GetSamplerState(hle_arg(c, 2), static_cast<D3DSAMPLERSTATETYPE>(hle_arg(c, 3)), &v) : D3DERR_INVALIDCALL;
@@ -2704,8 +3151,26 @@ static void dev_GetSamplerState(CPU* c) {
     hle_ret_stdcall(c, 4, static_cast<uint32_t>(hr));
 }
 static void dev_SetSamplerState(CPU* c) {
-    auto* d = unwrap<IDirect3DDevice9>(hle_arg(c, 1));
-    HRESULT hr = d ? d->SetSamplerState(hle_arg(c, 2), static_cast<D3DSAMPLERSTATETYPE>(hle_arg(c, 3)), hle_arg(c, 4)) : D3DERR_INVALIDCALL;
+    uint32_t dev_gva = hle_arg(c, 1);
+    uint32_t sampler = hle_arg(c, 2);
+    uint32_t type    = hle_arg(c, 3);
+    DWORD    val     = hle_arg(c, 4);
+    auto* d = unwrap_device(dev_gva);
+    if (!d) { hle_ret_stdcall(c, 4, static_cast<uint32_t>(D3DERR_INVALIDCALL)); return; }
+    int sidx = remap_sampler_idx(sampler);
+    bool can_cache = (sidx >= 0 && type >= 1u && type <= 13u) && dev_state_can_use(dev_gva);
+    if (can_cache) {
+        uint16_t mask = static_cast<uint16_t>(1u << type);
+        if ((g_dev_state.samp_valid[sidx] & mask) != 0u && g_dev_state.samp_val[sidx][type] == val) {
+            hle_ret_stdcall(c, 4, static_cast<uint32_t>(D3D_OK));
+            return;
+        }
+    }
+    HRESULT hr = d->SetSamplerState(sampler, static_cast<D3DSAMPLERSTATETYPE>(type), val);
+    if (can_cache && SUCCEEDED(hr)) {
+        g_dev_state.samp_val[sidx][type] = val;
+        g_dev_state.samp_valid[sidx] |= static_cast<uint16_t>(1u << type);
+    }
     hle_ret_stdcall(c, 4, static_cast<uint32_t>(hr));
 }
 static void dev_ValidateDevice(CPU* c) {
@@ -2741,7 +3206,7 @@ static void dev_GetCurrentTexturePalette(CPU* c) {
     hle_ret_stdcall(c, 2, static_cast<uint32_t>(hr));
 }
 static void dev_SetScissorRect(CPU* c) {
-    auto* d = unwrap<IDirect3DDevice9>(hle_arg(c, 1));
+    auto* d = unwrap_device(hle_arg(c, 1));
     uint32_t r = hle_arg(c, 2);
     HRESULT hr = (d && r) ? d->SetScissorRect(reinterpret_cast<const RECT*>(guest_ptr(r))) : D3DERR_INVALIDCALL;
     hle_ret_stdcall(c, 2, static_cast<uint32_t>(hr));
@@ -2771,13 +3236,13 @@ static void dev_GetNPatchMode(CPU* c) {
     hle_ret_stdcall(c, 1, 0u);
 }
 static void dev_DrawPrimitive(CPU* c) {
-    auto* d = unwrap<IDirect3DDevice9>(hle_arg(c, 1));
+    auto* d = unwrap_device(hle_arg(c, 1));
     HRESULT hr = d ? d->DrawPrimitive(static_cast<D3DPRIMITIVETYPE>(hle_arg(c, 2)), hle_arg(c, 3), hle_arg(c, 4)) : D3DERR_INVALIDCALL;
     if (SUCCEEDED(hr)) g_d3d.stats.draw_calls++;
     hle_ret_stdcall(c, 4, static_cast<uint32_t>(hr));
 }
 static void dev_DrawIndexedPrimitive(CPU* c) {
-    auto* d = unwrap<IDirect3DDevice9>(hle_arg(c, 1));
+    auto* d = unwrap_device(hle_arg(c, 1));
     HRESULT hr = d ? d->DrawIndexedPrimitive(
         static_cast<D3DPRIMITIVETYPE>(hle_arg(c, 2)),
         static_cast<INT>(hle_arg(c, 3)), hle_arg(c, 4), hle_arg(c, 5), hle_arg(c, 6), hle_arg(c, 7)) : D3DERR_INVALIDCALL;
@@ -2785,31 +3250,56 @@ static void dev_DrawIndexedPrimitive(CPU* c) {
     hle_ret_stdcall(c, 7, static_cast<uint32_t>(hr));
 }
 static void dev_DrawPrimitiveUP(CPU* c) {
-    auto* d = unwrap<IDirect3DDevice9>(hle_arg(c, 1));
+    uint32_t dev_gva = hle_arg(c, 1);
+    auto* d = unwrap_device(dev_gva);
     uint32_t data_va = hle_arg(c, 4);
     HRESULT hr = (d && data_va) ? d->DrawPrimitiveUP(
         static_cast<D3DPRIMITIVETYPE>(hle_arg(c, 2)), hle_arg(c, 3), guest_ptr(data_va), hle_arg(c, 5)) : D3DERR_INVALIDCALL;
-    if (SUCCEEDED(hr)) g_d3d.stats.draw_calls++;
+    if (SUCCEEDED(hr)) {
+        /* DXVK clears m_state.vertexBuffers[0] on DrawPrimitiveUP */
+        if (dev_gva == g_fast_dev_gva.load(std::memory_order_relaxed)) {
+            if (g_dev_state_owner.load(std::memory_order_acquire) == current_thread_token()) {
+                g_dev_state.stream[0].vb.valid = false;
+            } else {
+                dev_state_invalidate_global(false);
+            }
+        }
+        g_d3d.stats.draw_calls++;
+    }
     hle_ret_stdcall(c, 5, static_cast<uint32_t>(hr));
 }
 static void dev_DrawIndexedPrimitiveUP(CPU* c) {
-    auto* d = unwrap<IDirect3DDevice9>(hle_arg(c, 1));
+    uint32_t dev_gva = hle_arg(c, 1);
+    auto* d = unwrap_device(dev_gva);
     uint32_t idx_va = hle_arg(c, 6), vtx_va = hle_arg(c, 8);
     HRESULT hr = (d && idx_va && vtx_va) ? d->DrawIndexedPrimitiveUP(
         static_cast<D3DPRIMITIVETYPE>(hle_arg(c, 2)), hle_arg(c, 3), hle_arg(c, 4), hle_arg(c, 5),
         guest_ptr(idx_va), static_cast<D3DFORMAT>(hle_arg(c, 7)), guest_ptr(vtx_va), hle_arg(c, 9)) : D3DERR_INVALIDCALL;
-    if (SUCCEEDED(hr)) g_d3d.stats.draw_calls++;
+    if (SUCCEEDED(hr)) {
+        /* DXVK clears m_state.vertexBuffers[0] and m_state.indices on DrawIndexedPrimitiveUP */
+        if (dev_gva == g_fast_dev_gva.load(std::memory_order_relaxed)) {
+            if (g_dev_state_owner.load(std::memory_order_acquire) == current_thread_token()) {
+                g_dev_state.stream[0].vb.valid = false;
+                g_dev_state.indices.valid      = false;
+            } else {
+                dev_state_invalidate_global(false);
+            }
+        }
+        g_d3d.stats.draw_calls++;
+    }
     hle_ret_stdcall(c, 9, static_cast<uint32_t>(hr));
 }
 static void dev_ProcessVertices(CPU* c) {
-    auto* d = unwrap<IDirect3DDevice9>(hle_arg(c, 1));
-    auto* vb = unwrap<IDirect3DVertexBuffer9>(hle_arg(c, 5));
+    auto* d = unwrap_device(hle_arg(c, 1));
+    ProxyEntry* vb_pe = lookup_proxy(hle_arg(c, 5));
+    auto* vb = vb_pe ? static_cast<IDirect3DVertexBuffer9*>(vb_pe->native_ptr) : nullptr;
     auto* vd = unwrap<IDirect3DVertexDeclaration9>(hle_arg(c, 6));
     HRESULT hr = (d && vb) ? d->ProcessVertices(hle_arg(c, 2), hle_arg(c, 3), hle_arg(c, 4), vb, vd, hle_arg(c, 7)) : D3DERR_INVALIDCALL;
+    if (SUCCEEDED(hr) && vb_pe) vb_pe->fresh_buffer = false;
     hle_ret_stdcall(c, 7, static_cast<uint32_t>(hr));
 }
 static void dev_CreateVertexDeclaration(CPU* c) {
-    auto* d = unwrap<IDirect3DDevice9>(hle_arg(c, 1));
+    auto* d = unwrap_device(hle_arg(c, 1));
     uint32_t el = hle_arg(c, 2), pp = hle_arg(c, 3);
     if (pp) wr32(pp, 0u);
     IDirect3DVertexDeclaration9* vd = nullptr;
@@ -2821,12 +3311,30 @@ static void dev_CreateVertexDeclaration(CPU* c) {
     hle_ret_stdcall(c, 3, static_cast<uint32_t>(hr));
 }
 static void dev_SetVertexDeclaration(CPU* c) {
-    auto* d = unwrap<IDirect3DDevice9>(hle_arg(c, 1));
-    auto* vd = unwrap<IDirect3DVertexDeclaration9>(hle_arg(c, 2));
-    hle_ret_stdcall(c, 2, d ? static_cast<uint32_t>(d->SetVertexDeclaration(vd)) : static_cast<uint32_t>(D3DERR_INVALIDCALL));
+    uint32_t dev_gva = hle_arg(c, 1);
+    uint32_t vd_gva  = hle_arg(c, 2);
+    auto* d = unwrap_device(dev_gva);
+    if (!d) { hle_ret_stdcall(c, 2, static_cast<uint32_t>(D3DERR_INVALIDCALL)); return; }
+    bool can_cache = dev_state_can_use(dev_gva);
+    ProxyEntry* pe = nullptr;
+    IDirect3DVertexDeclaration9* vd = nullptr;
+    uint64_t epoch = 0u;
+    if (can_cache) {
+        if (bound_obj_is_redundant<IDirect3DVertexDeclaration9>(g_dev_state.vdecl, vd_gva, &pe, &vd, &epoch)) {
+            hle_ret_stdcall(c, 2, static_cast<uint32_t>(D3D_OK));
+            return;
+        }
+    } else if (vd_gva) {
+        vd = unwrap<IDirect3DVertexDeclaration9>(vd_gva);
+    }
+    HRESULT hr = d->SetVertexDeclaration(vd);
+    if (can_cache && SUCCEEDED(hr)) {
+        bound_obj_record(g_dev_state.vdecl, vd_gva, pe, vd, epoch);
+    }
+    hle_ret_stdcall(c, 2, static_cast<uint32_t>(hr));
 }
 static void dev_GetVertexDeclaration(CPU* c) {
-    auto* d = unwrap<IDirect3DDevice9>(hle_arg(c, 1));
+    auto* d = unwrap_device(hle_arg(c, 1));
     uint32_t pp = hle_arg(c, 2);
     IDirect3DVertexDeclaration9* vd = nullptr;
     HRESULT hr = (d && pp) ? d->GetVertexDeclaration(&vd) : D3DERR_INVALIDCALL;
@@ -2834,11 +3342,16 @@ static void dev_GetVertexDeclaration(CPU* c) {
     hle_ret_stdcall(c, 2, static_cast<uint32_t>(hr));
 }
 static void dev_SetFVF(CPU* c) {
-    auto* d = unwrap<IDirect3DDevice9>(hle_arg(c, 1));
-    hle_ret_stdcall(c, 2, d ? static_cast<uint32_t>(d->SetFVF(hle_arg(c, 2))) : static_cast<uint32_t>(D3DERR_INVALIDCALL));
+    uint32_t dev_gva = hle_arg(c, 1);
+    auto* d = unwrap_device(dev_gva);
+    HRESULT hr = d ? d->SetFVF(hle_arg(c, 2)) : D3DERR_INVALIDCALL;
+    if (SUCCEEDED(hr) && dev_state_can_use(dev_gva)) {
+        g_dev_state.vdecl.valid = false;
+    }
+    hle_ret_stdcall(c, 2, static_cast<uint32_t>(hr));
 }
 static void dev_GetFVF(CPU* c) {
-    auto* d = unwrap<IDirect3DDevice9>(hle_arg(c, 1));
+    auto* d = unwrap_device(hle_arg(c, 1));
     uint32_t out = hle_arg(c, 2);
     DWORD f = 0;
     HRESULT hr = (d && out) ? d->GetFVF(&f) : D3DERR_INVALIDCALL;
@@ -2846,7 +3359,7 @@ static void dev_GetFVF(CPU* c) {
     hle_ret_stdcall(c, 2, static_cast<uint32_t>(hr));
 }
 static void dev_CreateVertexShader(CPU* c) {
-    auto* d = unwrap<IDirect3DDevice9>(hle_arg(c, 1));
+    auto* d = unwrap_device(hle_arg(c, 1));
     uint32_t bc = hle_arg(c, 2), pp = hle_arg(c, 3);
     if (pp) wr32(pp, 0u);
     IDirect3DVertexShader9* vs = nullptr;
@@ -2858,12 +3371,30 @@ static void dev_CreateVertexShader(CPU* c) {
     hle_ret_stdcall(c, 3, static_cast<uint32_t>(hr));
 }
 static void dev_SetVertexShader(CPU* c) {
-    auto* d = unwrap<IDirect3DDevice9>(hle_arg(c, 1));
-    auto* vs = unwrap<IDirect3DVertexShader9>(hle_arg(c, 2));
-    hle_ret_stdcall(c, 2, d ? static_cast<uint32_t>(d->SetVertexShader(vs)) : static_cast<uint32_t>(D3DERR_INVALIDCALL));
+    uint32_t dev_gva = hle_arg(c, 1);
+    uint32_t vs_gva  = hle_arg(c, 2);
+    auto* d = unwrap_device(dev_gva);
+    if (!d) { hle_ret_stdcall(c, 2, static_cast<uint32_t>(D3DERR_INVALIDCALL)); return; }
+    bool can_cache = dev_state_can_use(dev_gva);
+    ProxyEntry* pe = nullptr;
+    IDirect3DVertexShader9* vs = nullptr;
+    uint64_t epoch = 0u;
+    if (can_cache) {
+        if (bound_obj_is_redundant<IDirect3DVertexShader9>(g_dev_state.vs, vs_gva, &pe, &vs, &epoch)) {
+            hle_ret_stdcall(c, 2, static_cast<uint32_t>(D3D_OK));
+            return;
+        }
+    } else if (vs_gva) {
+        vs = unwrap<IDirect3DVertexShader9>(vs_gva);
+    }
+    HRESULT hr = d->SetVertexShader(vs);
+    if (can_cache && SUCCEEDED(hr)) {
+        bound_obj_record(g_dev_state.vs, vs_gva, pe, vs, epoch);
+    }
+    hle_ret_stdcall(c, 2, static_cast<uint32_t>(hr));
 }
 static void dev_GetVertexShader(CPU* c) {
-    auto* d = unwrap<IDirect3DDevice9>(hle_arg(c, 1));
+    auto* d = unwrap_device(hle_arg(c, 1));
     uint32_t pp = hle_arg(c, 2);
     IDirect3DVertexShader9* vs = nullptr;
     HRESULT hr = (d && pp) ? d->GetVertexShader(&vs) : D3DERR_INVALIDCALL;
@@ -2871,49 +3402,111 @@ static void dev_GetVertexShader(CPU* c) {
     hle_ret_stdcall(c, 2, static_cast<uint32_t>(hr));
 }
 static void dev_SetVertexShaderConstantF(CPU* c) {
-    auto* d = unwrap<IDirect3DDevice9>(hle_arg(c, 1));
-    uint32_t data = hle_arg(c, 3);
-    HRESULT hr = (d && data) ? d->SetVertexShaderConstantF(hle_arg(c, 2), reinterpret_cast<const float*>(guest_ptr(data)), hle_arg(c, 4)) : D3DERR_INVALIDCALL;
+    uint32_t dev_gva = hle_arg(c, 1);
+    uint32_t start   = hle_arg(c, 2);
+    uint32_t data    = hle_arg(c, 3);
+    uint32_t cnt     = hle_arg(c, 4);
+    auto* d = unwrap_device(dev_gva);
+    if (!d || !data) { hle_ret_stdcall(c, 4, static_cast<uint32_t>(D3DERR_INVALIDCALL)); return; }
+    const float* src = reinterpret_cast<const float*>(guest_ptr(data));
+    bool can_cache = dev_state_can_use(dev_gva) && cnt > 0u &&
+                     start < DeviceStateCache::kMaxVsCf &&
+                     cnt <= (DeviceStateCache::kMaxVsCf - start);
+    if (can_cache) {
+        if (cnt <= DeviceStateCache::kSmallCfMax) {
+            if (cf_range_valid(g_dev_state.vs_cf_valid, start, cnt) &&
+                memcmp(&g_dev_state.vs_cf[start * 4u], src, cnt * 16u) == 0) {
+                hle_ret_stdcall(c, 4, static_cast<uint32_t>(D3D_OK));
+                return;
+            }
+        } else {
+            cf_range_clear(g_dev_state.vs_cf_valid, start, cnt);
+        }
+    }
+    HRESULT hr = d->SetVertexShaderConstantF(start, src, cnt);
+    if (can_cache && cnt <= DeviceStateCache::kSmallCfMax && SUCCEEDED(hr)) {
+        memcpy(&g_dev_state.vs_cf[start * 4u], src, cnt * 16u);
+        cf_range_set(g_dev_state.vs_cf_valid, start, cnt);
+    }
     hle_ret_stdcall(c, 4, static_cast<uint32_t>(hr));
 }
 static void dev_GetVertexShaderConstantF(CPU* c) {
-    auto* d = unwrap<IDirect3DDevice9>(hle_arg(c, 1));
+    auto* d = unwrap_device(hle_arg(c, 1));
     uint32_t data = hle_arg(c, 3);
     HRESULT hr = (d && data) ? d->GetVertexShaderConstantF(hle_arg(c, 2), reinterpret_cast<float*>(guest_ptr(data)), hle_arg(c, 4)) : D3DERR_INVALIDCALL;
     hle_ret_stdcall(c, 4, static_cast<uint32_t>(hr));
 }
 static void dev_SetVertexShaderConstantI(CPU* c) {
-    auto* d = unwrap<IDirect3DDevice9>(hle_arg(c, 1));
+    auto* d = unwrap_device(hle_arg(c, 1));
     uint32_t data = hle_arg(c, 3);
     HRESULT hr = (d && data) ? d->SetVertexShaderConstantI(hle_arg(c, 2), reinterpret_cast<const int*>(guest_ptr(data)), hle_arg(c, 4)) : D3DERR_INVALIDCALL;
     hle_ret_stdcall(c, 4, static_cast<uint32_t>(hr));
 }
 static void dev_GetVertexShaderConstantI(CPU* c) {
-    auto* d = unwrap<IDirect3DDevice9>(hle_arg(c, 1));
+    auto* d = unwrap_device(hle_arg(c, 1));
     uint32_t data = hle_arg(c, 3);
     HRESULT hr = (d && data) ? d->GetVertexShaderConstantI(hle_arg(c, 2), reinterpret_cast<int*>(guest_ptr(data)), hle_arg(c, 4)) : D3DERR_INVALIDCALL;
     hle_ret_stdcall(c, 4, static_cast<uint32_t>(hr));
 }
 static void dev_SetVertexShaderConstantB(CPU* c) {
-    auto* d = unwrap<IDirect3DDevice9>(hle_arg(c, 1));
+    auto* d = unwrap_device(hle_arg(c, 1));
     uint32_t data = hle_arg(c, 3);
     HRESULT hr = (d && data) ? d->SetVertexShaderConstantB(hle_arg(c, 2), reinterpret_cast<const BOOL*>(guest_ptr(data)), hle_arg(c, 4)) : D3DERR_INVALIDCALL;
     hle_ret_stdcall(c, 4, static_cast<uint32_t>(hr));
 }
 static void dev_GetVertexShaderConstantB(CPU* c) {
-    auto* d = unwrap<IDirect3DDevice9>(hle_arg(c, 1));
+    auto* d = unwrap_device(hle_arg(c, 1));
     uint32_t data = hle_arg(c, 3);
     HRESULT hr = (d && data) ? d->GetVertexShaderConstantB(hle_arg(c, 2), reinterpret_cast<BOOL*>(guest_ptr(data)), hle_arg(c, 4)) : D3DERR_INVALIDCALL;
     hle_ret_stdcall(c, 4, static_cast<uint32_t>(hr));
 }
 static void dev_SetStreamSource(CPU* c) {
-    auto* d = unwrap<IDirect3DDevice9>(hle_arg(c, 1));
-    auto* vb = unwrap<IDirect3DVertexBuffer9>(hle_arg(c, 3));
-    HRESULT hr = d ? d->SetStreamSource(hle_arg(c, 2), vb, hle_arg(c, 4), hle_arg(c, 5)) : D3DERR_INVALIDCALL;
+    uint32_t dev_gva = hle_arg(c, 1);
+    uint32_t stream  = hle_arg(c, 2);
+    uint32_t vb_gva  = hle_arg(c, 3);
+    uint32_t off     = hle_arg(c, 4);
+    uint32_t stride  = hle_arg(c, 5);
+    auto* d = unwrap_device(dev_gva);
+    if (!d) { hle_ret_stdcall(c, 5, static_cast<uint32_t>(D3DERR_INVALIDCALL)); return; }
+    bool can_cache = (stream < DeviceStateCache::kNumStreams) && dev_state_can_use(dev_gva);
+    if (vb_gva == 0u) {
+        HRESULT hr = d->SetStreamSource(stream, nullptr, off, stride);
+        if (can_cache) g_dev_state.stream[stream].vb.valid = false;
+        hle_ret_stdcall(c, 5, static_cast<uint32_t>(hr));
+        return;
+    }
+    ProxyEntry* pe = nullptr;
+    IDirect3DVertexBuffer9* vb = nullptr;
+    uint64_t epoch = 0u;
+    uint64_t vbl_ep = 0u;
+    if (can_cache) {
+        StreamCache& sc = g_dev_state.stream[stream];
+        vbl_ep = g_vb_lock_epoch.load(std::memory_order_acquire);
+        if (sc.vb.valid && sc.offset == off && sc.stride == stride && sc.vb_lock_epoch == vbl_ep) {
+            if (bound_obj_is_redundant<IDirect3DVertexBuffer9>(sc.vb, vb_gva, &pe, &vb, &epoch)) {
+                hle_ret_stdcall(c, 5, static_cast<uint32_t>(D3D_OK));
+                return;
+            }
+        } else {
+            epoch = g_proxy_map_epoch.load(std::memory_order_acquire);
+            pe = lookup_proxy(vb_gva);
+            vb = pe ? static_cast<IDirect3DVertexBuffer9*>(pe->native_ptr) : nullptr;
+        }
+    } else {
+        vb = unwrap<IDirect3DVertexBuffer9>(vb_gva);
+    }
+    HRESULT hr = d->SetStreamSource(stream, vb, off, stride);
+    if (can_cache && SUCCEEDED(hr)) {
+        StreamCache& sc = g_dev_state.stream[stream];
+        bound_obj_record(sc.vb, vb_gva, pe, vb, epoch);
+        sc.offset        = off;
+        sc.stride        = stride;
+        sc.vb_lock_epoch = vbl_ep;
+    }
     hle_ret_stdcall(c, 5, static_cast<uint32_t>(hr));
 }
 static void dev_GetStreamSource(CPU* c) {
-    auto* d = unwrap<IDirect3DDevice9>(hle_arg(c, 1));
+    auto* d = unwrap_device(hle_arg(c, 1));
     uint32_t pp = hle_arg(c, 3), poff = hle_arg(c, 4), pstr = hle_arg(c, 5);
     IDirect3DVertexBuffer9* vb = nullptr;
     UINT off = 0, stride = 0;
@@ -2924,12 +3517,28 @@ static void dev_GetStreamSource(CPU* c) {
     hle_ret_stdcall(c, 5, static_cast<uint32_t>(hr));
 }
 static void dev_SetStreamSourceFreq(CPU* c) {
-    auto* d = unwrap<IDirect3DDevice9>(hle_arg(c, 1));
-    HRESULT hr = d ? d->SetStreamSourceFreq(hle_arg(c, 2), hle_arg(c, 3)) : D3DERR_INVALIDCALL;
+    uint32_t dev_gva = hle_arg(c, 1);
+    uint32_t stream  = hle_arg(c, 2);
+    UINT     setting = hle_arg(c, 3);
+    auto* d = unwrap_device(dev_gva);
+    if (!d) { hle_ret_stdcall(c, 3, static_cast<uint32_t>(D3DERR_INVALIDCALL)); return; }
+    bool can_cache = (stream < DeviceStateCache::kNumStreams) && dev_state_can_use(dev_gva);
+    if (can_cache) {
+        uint32_t bit = 1u << stream;
+        if ((g_dev_state.stream_freq_valid & bit) != 0u && g_dev_state.stream_freq[stream] == setting) {
+            hle_ret_stdcall(c, 3, static_cast<uint32_t>(D3D_OK));
+            return;
+        }
+    }
+    HRESULT hr = d->SetStreamSourceFreq(stream, setting);
+    if (can_cache && SUCCEEDED(hr)) {
+        g_dev_state.stream_freq[stream] = setting;
+        g_dev_state.stream_freq_valid |= (1u << stream);
+    }
     hle_ret_stdcall(c, 3, static_cast<uint32_t>(hr));
 }
 static void dev_GetStreamSourceFreq(CPU* c) {
-    auto* d = unwrap<IDirect3DDevice9>(hle_arg(c, 1));
+    auto* d = unwrap_device(hle_arg(c, 1));
     uint32_t out = hle_arg(c, 3);
     UINT div = 1;
     HRESULT hr = (d && out) ? d->GetStreamSourceFreq(hle_arg(c, 2), &div) : D3DERR_INVALIDCALL;
@@ -2937,12 +3546,30 @@ static void dev_GetStreamSourceFreq(CPU* c) {
     hle_ret_stdcall(c, 3, static_cast<uint32_t>(hr));
 }
 static void dev_SetIndices(CPU* c) {
-    auto* d = unwrap<IDirect3DDevice9>(hle_arg(c, 1));
-    auto* ib = unwrap<IDirect3DIndexBuffer9>(hle_arg(c, 2));
-    hle_ret_stdcall(c, 2, d ? static_cast<uint32_t>(d->SetIndices(ib)) : static_cast<uint32_t>(D3DERR_INVALIDCALL));
+    uint32_t dev_gva = hle_arg(c, 1);
+    uint32_t ib_gva  = hle_arg(c, 2);
+    auto* d = unwrap_device(dev_gva);
+    if (!d) { hle_ret_stdcall(c, 2, static_cast<uint32_t>(D3DERR_INVALIDCALL)); return; }
+    bool can_cache = dev_state_can_use(dev_gva);
+    ProxyEntry* pe = nullptr;
+    IDirect3DIndexBuffer9* ib = nullptr;
+    uint64_t epoch = 0u;
+    if (can_cache) {
+        if (bound_obj_is_redundant<IDirect3DIndexBuffer9>(g_dev_state.indices, ib_gva, &pe, &ib, &epoch)) {
+            hle_ret_stdcall(c, 2, static_cast<uint32_t>(D3D_OK));
+            return;
+        }
+    } else if (ib_gva) {
+        ib = unwrap<IDirect3DIndexBuffer9>(ib_gva);
+    }
+    HRESULT hr = d->SetIndices(ib);
+    if (can_cache && SUCCEEDED(hr)) {
+        bound_obj_record(g_dev_state.indices, ib_gva, pe, ib, epoch);
+    }
+    hle_ret_stdcall(c, 2, static_cast<uint32_t>(hr));
 }
 static void dev_GetIndices(CPU* c) {
-    auto* d = unwrap<IDirect3DDevice9>(hle_arg(c, 1));
+    auto* d = unwrap_device(hle_arg(c, 1));
     uint32_t pp = hle_arg(c, 2);
     IDirect3DIndexBuffer9* ib = nullptr;
     HRESULT hr = (d && pp) ? d->GetIndices(&ib) : D3DERR_INVALIDCALL;
@@ -2950,7 +3577,7 @@ static void dev_GetIndices(CPU* c) {
     hle_ret_stdcall(c, 2, static_cast<uint32_t>(hr));
 }
 static void dev_CreatePixelShader(CPU* c) {
-    auto* d = unwrap<IDirect3DDevice9>(hle_arg(c, 1));
+    auto* d = unwrap_device(hle_arg(c, 1));
     uint32_t bc = hle_arg(c, 2), pp = hle_arg(c, 3);
     if (pp) wr32(pp, 0u);
     IDirect3DPixelShader9* ps = nullptr;
@@ -2962,12 +3589,30 @@ static void dev_CreatePixelShader(CPU* c) {
     hle_ret_stdcall(c, 3, static_cast<uint32_t>(hr));
 }
 static void dev_SetPixelShader(CPU* c) {
-    auto* d = unwrap<IDirect3DDevice9>(hle_arg(c, 1));
-    auto* ps = unwrap<IDirect3DPixelShader9>(hle_arg(c, 2));
-    hle_ret_stdcall(c, 2, d ? static_cast<uint32_t>(d->SetPixelShader(ps)) : static_cast<uint32_t>(D3DERR_INVALIDCALL));
+    uint32_t dev_gva = hle_arg(c, 1);
+    uint32_t ps_gva  = hle_arg(c, 2);
+    auto* d = unwrap_device(dev_gva);
+    if (!d) { hle_ret_stdcall(c, 2, static_cast<uint32_t>(D3DERR_INVALIDCALL)); return; }
+    bool can_cache = dev_state_can_use(dev_gva);
+    ProxyEntry* pe = nullptr;
+    IDirect3DPixelShader9* ps = nullptr;
+    uint64_t epoch = 0u;
+    if (can_cache) {
+        if (bound_obj_is_redundant<IDirect3DPixelShader9>(g_dev_state.ps, ps_gva, &pe, &ps, &epoch)) {
+            hle_ret_stdcall(c, 2, static_cast<uint32_t>(D3D_OK));
+            return;
+        }
+    } else if (ps_gva) {
+        ps = unwrap<IDirect3DPixelShader9>(ps_gva);
+    }
+    HRESULT hr = d->SetPixelShader(ps);
+    if (can_cache && SUCCEEDED(hr)) {
+        bound_obj_record(g_dev_state.ps, ps_gva, pe, ps, epoch);
+    }
+    hle_ret_stdcall(c, 2, static_cast<uint32_t>(hr));
 }
 static void dev_GetPixelShader(CPU* c) {
-    auto* d = unwrap<IDirect3DDevice9>(hle_arg(c, 1));
+    auto* d = unwrap_device(hle_arg(c, 1));
     uint32_t pp = hle_arg(c, 2);
     IDirect3DPixelShader9* ps = nullptr;
     HRESULT hr = (d && pp) ? d->GetPixelShader(&ps) : D3DERR_INVALIDCALL;
@@ -2975,37 +3620,60 @@ static void dev_GetPixelShader(CPU* c) {
     hle_ret_stdcall(c, 2, static_cast<uint32_t>(hr));
 }
 static void dev_SetPixelShaderConstantF(CPU* c) {
-    auto* d = unwrap<IDirect3DDevice9>(hle_arg(c, 1));
-    uint32_t data = hle_arg(c, 3);
-    HRESULT hr = (d && data) ? d->SetPixelShaderConstantF(hle_arg(c, 2), reinterpret_cast<const float*>(guest_ptr(data)), hle_arg(c, 4)) : D3DERR_INVALIDCALL;
+    uint32_t dev_gva = hle_arg(c, 1);
+    uint32_t start   = hle_arg(c, 2);
+    uint32_t data    = hle_arg(c, 3);
+    uint32_t cnt     = hle_arg(c, 4);
+    auto* d = unwrap_device(dev_gva);
+    if (!d || !data) { hle_ret_stdcall(c, 4, static_cast<uint32_t>(D3DERR_INVALIDCALL)); return; }
+    const float* src = reinterpret_cast<const float*>(guest_ptr(data));
+    bool can_cache = dev_state_can_use(dev_gva) && cnt > 0u &&
+                     start < DeviceStateCache::kMaxPsCf &&
+                     cnt <= (DeviceStateCache::kMaxPsCf - start);
+    if (can_cache) {
+        if (cnt <= DeviceStateCache::kSmallCfMax) {
+            if (cf_range_valid(g_dev_state.ps_cf_valid, start, cnt) &&
+                memcmp(&g_dev_state.ps_cf[start * 4u], src, cnt * 16u) == 0) {
+                hle_ret_stdcall(c, 4, static_cast<uint32_t>(D3D_OK));
+                return;
+            }
+        } else {
+            cf_range_clear(g_dev_state.ps_cf_valid, start, cnt);
+        }
+    }
+    HRESULT hr = d->SetPixelShaderConstantF(start, src, cnt);
+    if (can_cache && cnt <= DeviceStateCache::kSmallCfMax && SUCCEEDED(hr)) {
+        memcpy(&g_dev_state.ps_cf[start * 4u], src, cnt * 16u);
+        cf_range_set(g_dev_state.ps_cf_valid, start, cnt);
+    }
     hle_ret_stdcall(c, 4, static_cast<uint32_t>(hr));
 }
 static void dev_GetPixelShaderConstantF(CPU* c) {
-    auto* d = unwrap<IDirect3DDevice9>(hle_arg(c, 1));
+    auto* d = unwrap_device(hle_arg(c, 1));
     uint32_t data = hle_arg(c, 3);
     HRESULT hr = (d && data) ? d->GetPixelShaderConstantF(hle_arg(c, 2), reinterpret_cast<float*>(guest_ptr(data)), hle_arg(c, 4)) : D3DERR_INVALIDCALL;
     hle_ret_stdcall(c, 4, static_cast<uint32_t>(hr));
 }
 static void dev_SetPixelShaderConstantI(CPU* c) {
-    auto* d = unwrap<IDirect3DDevice9>(hle_arg(c, 1));
+    auto* d = unwrap_device(hle_arg(c, 1));
     uint32_t data = hle_arg(c, 3);
     HRESULT hr = (d && data) ? d->SetPixelShaderConstantI(hle_arg(c, 2), reinterpret_cast<const int*>(guest_ptr(data)), hle_arg(c, 4)) : D3DERR_INVALIDCALL;
     hle_ret_stdcall(c, 4, static_cast<uint32_t>(hr));
 }
 static void dev_GetPixelShaderConstantI(CPU* c) {
-    auto* d = unwrap<IDirect3DDevice9>(hle_arg(c, 1));
+    auto* d = unwrap_device(hle_arg(c, 1));
     uint32_t data = hle_arg(c, 3);
     HRESULT hr = (d && data) ? d->GetPixelShaderConstantI(hle_arg(c, 2), reinterpret_cast<int*>(guest_ptr(data)), hle_arg(c, 4)) : D3DERR_INVALIDCALL;
     hle_ret_stdcall(c, 4, static_cast<uint32_t>(hr));
 }
 static void dev_SetPixelShaderConstantB(CPU* c) {
-    auto* d = unwrap<IDirect3DDevice9>(hle_arg(c, 1));
+    auto* d = unwrap_device(hle_arg(c, 1));
     uint32_t data = hle_arg(c, 3);
     HRESULT hr = (d && data) ? d->SetPixelShaderConstantB(hle_arg(c, 2), reinterpret_cast<const BOOL*>(guest_ptr(data)), hle_arg(c, 4)) : D3DERR_INVALIDCALL;
     hle_ret_stdcall(c, 4, static_cast<uint32_t>(hr));
 }
 static void dev_GetPixelShaderConstantB(CPU* c) {
-    auto* d = unwrap<IDirect3DDevice9>(hle_arg(c, 1));
+    auto* d = unwrap_device(hle_arg(c, 1));
     uint32_t data = hle_arg(c, 3);
     HRESULT hr = (d && data) ? d->GetPixelShaderConstantB(hle_arg(c, 2), reinterpret_cast<BOOL*>(guest_ptr(data)), hle_arg(c, 4)) : D3DERR_INVALIDCALL;
     hle_ret_stdcall(c, 4, static_cast<uint32_t>(hr));
@@ -3014,7 +3682,7 @@ static void dev_DrawRectPatch(CPU* c) { hle_ret_stdcall(c, 4, static_cast<uint32
 static void dev_DrawTriPatch(CPU* c)  { hle_ret_stdcall(c, 4, static_cast<uint32_t>(D3DERR_INVALIDCALL)); }
 static void dev_DeletePatch(CPU* c)   { hle_ret_stdcall(c, 2, static_cast<uint32_t>(D3D_OK)); }
 static void dev_CreateQuery(CPU* c) {
-    auto* d = unwrap<IDirect3DDevice9>(hle_arg(c, 1));
+    auto* d = unwrap_device(hle_arg(c, 1));
     auto  qt = static_cast<D3DQUERYTYPE>(hle_arg(c, 2));
     uint32_t pp = hle_arg(c, 3);
     if (!d) { hle_ret_stdcall(c, 3, static_cast<uint32_t>(D3DERR_INVALIDCALL)); return; }
@@ -3387,6 +4055,9 @@ void dmc_d3d9_get_stats(dmc_d3d9_stats_t* out) {
 
 void dmc_d3d9_shutdown(void) {
     std::lock_guard<std::mutex> lk(g_d3d.mutex);
+    g_fast_dev_gva.store(0u, std::memory_order_release);
+    g_fast_dev_ptr.store(nullptr, std::memory_order_release);
+    dev_state_reset_locked(true);
     for (auto& kv : g_d3d.va_to_proxy) {
         /* Avoid touching guest_free if guest arena is already torn down */
         delete kv.second;
@@ -3401,6 +4072,13 @@ void dmc_d3d9_shutdown(void) {
     memset(&g_d3d.stats, 0, sizeof(g_d3d.stats));
     g_d3d.stop_after_presents = 0u;
     g_d3d.capture_bmp_path[0] = '\0';
+#if defined(__aarch64__)
+    for (uint32_t i = 0u; i < PROXY_LCACHE_THREADS; ++i) {
+        g_proxy_lcache[i].poll_query = nullptr;
+    }
+#else
+    t_proxy_lcache.poll_query = nullptr;
+#endif
 #ifdef _WIN32
     if (g_d3d.owns_host_hwnd && g_d3d.host_hwnd) {
         DestroyWindow(g_d3d.host_hwnd);

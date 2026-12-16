@@ -3,7 +3,8 @@
 tools/regen_recomp.py — One-command regeneration of all lifted C code from YOUR copy of the game.
 
 The git repository ships no game code. Everything under recomp/{exe,physx,apex,ntjobcode}/,
-recomp/exe/wwise_fast/ and recomp/recomp_{dispatch.c,decls.h,sources.cmake} is generated
+recomp/exe/wwise_fast/, recomp/exe/hot_fast/, recomp/ntjobcode/fast/ and
+recomp/recomp_{dispatch.c,decls.h,sources.cmake} is generated
 from the retail PC binaries by this script, which replays the exact layout of the tested
 build (recomp/recomp_layout.txt.gz: function addresses and sizes only) and then checks the
 result byte-for-byte against recomp/recomp_generated.sha256.
@@ -21,6 +22,7 @@ Steps:
   6. tools/devirt_wwise_tus.py, tools/optimize_wwise_tus.py   (Wwise fast path)
   7. recomp/patches/*.patch       hand-written fixes (added lines only, zero context)
   8. tools/devirt_all_tus.py      constant guest calls -> direct C calls (all TUs)
+     tools/optimize_hot_tus.py    NTJobCode + top 18 hot UE3 fast-path TUs
   9. verify every generated file against recomp/recomp_generated.sha256
 
 Requires Python 3.10+ with pefile and capstone, and the tools/pcrecomp submodule with
@@ -130,6 +132,8 @@ def clean_generated():
         for p in glob.glob(os.path.join(d, "*.c")):
             os.remove(p)
     shutil.rmtree(os.path.join(RECOMP, "exe", "wwise_fast"), ignore_errors=True)
+    shutil.rmtree(os.path.join(RECOMP, "exe", "hot_fast"), ignore_errors=True)
+    shutil.rmtree(os.path.join(RECOMP, "ntjobcode", "fast"), ignore_errors=True)
 
 
 def replay_lift(workers):
@@ -281,8 +285,9 @@ def main():
     run_tool("optimize_wwise_tus.py")
     step(7, "Hand-written fixes")
     apply_hand_patches()
-    step(8, "Direct calls")
+    step(8, "Direct calls and hot fast-path TUs")
     run_tool("devirt_all_tus.py")
+    run_tool("optimize_hot_tus.py")
     step(9, "Verify against the tested build")
     ok, bad = verify()
     mins = (time.time() - t0) / 60

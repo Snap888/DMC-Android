@@ -54,6 +54,9 @@ def tu_files():
 def generated_files():
     files = tu_files()
     files += sorted(glob.glob(os.path.join(REPO_ROOT, "recomp", "exe", "wwise_fast", "*.c")))
+    files += sorted(glob.glob(os.path.join(REPO_ROOT, "recomp", "exe", "wwise_fast", "*.h")))
+    files += sorted(glob.glob(os.path.join(REPO_ROOT, "recomp", "exe", "hot_fast", "*.c")))
+    files += sorted(glob.glob(os.path.join(REPO_ROOT, "recomp", "ntjobcode", "fast", "*.c")))
     for name in ("recomp_dispatch.c", "recomp_decls.h", "recomp_sources.cmake"):
         files.append(os.path.join(REPO_ROOT, "recomp", name))
     return files

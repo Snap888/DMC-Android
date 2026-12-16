@@ -65,6 +65,7 @@ public class LauncherActivity extends Activity
     private static final String PREFS_NAME     = "dmc_recomp_launcher";
     private static final String KEY_GAME_DIR   = "game_dir";
     private static final String KEY_PRESET     = "graphics_preset";
+    private static final String KEY_PERF_BOOST = "perf_boost";
     private static final String KEY_FPS_IDX    = "fps_idx";
     private static final String KEY_SKIP_MOVIE = "skip_movies";
     private static final String KEY_TOGGLE_ST  = "toggle_stances";
@@ -78,6 +79,14 @@ public class LauncherActivity extends Activity
     private static final int REQ_MANAGE_ALL_FILES = 2003;
     private static final int REQ_PICK_DRIVER_ZIP  = 2004;
 
+    /* Spinner order (low -> high resolution), preserving canonical preset IDs
+     * (0=720p, 1=900p, 2=1080p, 3=540p) for SharedPreferences and JNI/C parity. */
+    private static final int[] PRESET_VALUES = new int[] {
+            ConfigGenerator.PRESET_ULTRA_PERFORMANCE_540P,
+            ConfigGenerator.PRESET_PERFORMANCE_720P,
+            ConfigGenerator.PRESET_BALANCED_900P,
+            ConfigGenerator.PRESET_HIGH_1080P
+    };
     private static final int[] FPS_CAP_VALUES = new int[] { 60, 30, 0 };
 
     private final NativeEngineBridge engineBridge = new NativeEngineBridge();
@@ -135,6 +144,8 @@ public class LauncherActivity extends Activity
     private TextView txtViewportInfo;
     private Spinner spnGraphicsPreset;
     private Spinner spnFpsCap;
+    private CheckBox chkPerfBoost;
+    private TextView txtPerfBoostHint;
     private Spinner spnVulkanDriver;
     private Button btnAddDriver;
     private Button btnRemoveDriver;
@@ -162,6 +173,8 @@ public class LauncherActivity extends Activity
     private String selectedDriverId = VulkanDriverManager.ID_BUNDLED_TURNIP;
     private boolean driverImportBusy = false;
     private boolean suppressDriverSpinnerEvent = false;
+    private boolean savedPerfBoostPref = false;
+    private boolean suppressGraphicsUiEvents = false;
 
     private int panelWidth    = 1280;
     private int panelHeight   = 720;
@@ -290,6 +303,8 @@ public class LauncherActivity extends Activity
         txtViewportInfo     = findViewById(R.id.txtViewportInfo);
         spnGraphicsPreset   = findViewById(R.id.spnGraphicsPreset);
         spnFpsCap           = findViewById(R.id.spnFpsCap);
+        chkPerfBoost        = findViewById(R.id.chkPerfBoost);
+        txtPerfBoostHint    = findViewById(R.id.txtPerfBoostHint);
         spnVulkanDriver     = findViewById(R.id.spnVulkanDriver);
         btnAddDriver        = findViewById(R.id.btnAddDriver);
         btnRemoveDriver     = findViewById(R.id.btnRemoveDriver);
@@ -329,6 +344,7 @@ public class LauncherActivity extends Activity
                 this,
                 android.R.layout.simple_spinner_dropdown_item,
                 new String[] {
+                        "Ultra Performance (540p • Max FPS)",
                         "Performance (720p • Low RAM)",
                         "Balanced (900p • APEX Cloth)",
                         "High (1080p • High Shadows)"
@@ -337,12 +353,26 @@ public class LauncherActivity extends Activity
         spnGraphicsPreset.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override
             public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
+                int preset = presetForSpinnerPosition(position);
+                updatePerfBoostUiState();
+                if (!suppressGraphicsUiEvents) {
+                    savePreferences();
+                }
                 if (!launchBusy && !gameplayActive) {
-                    applyPresetSurfaceSize(position);
+                    applyPresetSurfaceSize(preset);
                 }
             }
             @Override
             public void onNothingSelected(AdapterView<?> parent) {}
+        });
+
+        chkPerfBoost.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            if (suppressGraphicsUiEvents) return;
+            if (selectedGraphicsPreset() != ConfigGenerator.PRESET_ULTRA_PERFORMANCE_540P) {
+                savedPerfBoostPref = isChecked;
+                savePreferences();
+            }
+            updateViewportLabel();
         });
 
         ArrayAdapter<String> fpsAdapter = new ArrayAdapter<>(
@@ -437,18 +467,56 @@ public class LauncherActivity extends Activity
         });
     }
 
+    private int presetForSpinnerPosition(int pos) {
+        if (pos < 0 || pos >= PRESET_VALUES.length) {
+            return ConfigGenerator.PRESET_PERFORMANCE_720P;
+        }
+        return PRESET_VALUES[pos];
+    }
+
+    private int selectedGraphicsPreset() {
+        if (spnGraphicsPreset == null) return ConfigGenerator.PRESET_PERFORMANCE_720P;
+        return presetForSpinnerPosition(spnGraphicsPreset.getSelectedItemPosition());
+    }
+
+    private int spinnerPositionForPreset(int preset) {
+        for (int i = 0; i < PRESET_VALUES.length; ++i) {
+            if (PRESET_VALUES[i] == preset) return i;
+        }
+        return 1; /* ConfigGenerator.PRESET_PERFORMANCE_720P */
+    }
+
+    private boolean isPerformanceBoostEffective(int preset) {
+        return preset == ConfigGenerator.PRESET_ULTRA_PERFORMANCE_540P || savedPerfBoostPref;
+    }
+
+    private void updatePerfBoostUiState() {
+        if (chkPerfBoost == null) return;
+        int preset = selectedGraphicsPreset();
+        boolean isUltra = (preset == ConfigGenerator.PRESET_ULTRA_PERFORMANCE_540P);
+        boolean busy = launchBusy || driverImportBusy;
+        boolean prevSuppress = suppressGraphicsUiEvents;
+        suppressGraphicsUiEvents = true;
+        chkPerfBoost.setChecked(isUltra || savedPerfBoostPref);
+        chkPerfBoost.setEnabled(!busy && !isUltra);
+        chkPerfBoost.setAlpha(isUltra ? 0.72f : (busy ? 0.5f : 1.0f));
+        suppressGraphicsUiEvents = prevSuppress;
+        if (txtPerfBoostHint != null) {
+            txtPerfBoostHint.setText(isUltra ? R.string.chk_perf_boost_ultra_hint : R.string.chk_perf_boost_hint);
+        }
+    }
+
     private void updateViewportLabel() {
         if (txtViewportInfo == null) return;
-        int preset = (spnGraphicsPreset != null) ? spnGraphicsPreset.getSelectedItemPosition() : 0;
-        if (preset < 0) preset = 0;
+        int preset = selectedGraphicsPreset();
         int[] render = ConfigGenerator.computeRenderSize(preset, panelWidth, panelHeight);
-        if (render[0] == panelWidth && render[1] == panelHeight) {
-            txtViewportInfo.setText(getString(R.string.viewport_fmt, panelWidth, panelHeight));
-        } else {
-            txtViewportInfo.setText(String.format(
-                    Locale.US, "Render: %d × %d → Panel: %d × %d",
-                    render[0], render[1], panelWidth, panelHeight));
-        }
+        String base = (render[0] == panelWidth && render[1] == panelHeight)
+                ? getString(R.string.viewport_fmt, panelWidth, panelHeight)
+                : String.format(Locale.US, "Render: %d × %d → Panel: %d × %d",
+                        render[0], render[1], panelWidth, panelHeight);
+        txtViewportInfo.setText(isPerformanceBoostEffective(preset)
+                ? (base + " • Shadows/Post-FX Off")
+                : base);
     }
 
     private void applyPresetSurfaceSize(int preset) {
@@ -461,13 +529,18 @@ public class LauncherActivity extends Activity
 
     private void restoreSavedPreferences() {
         SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
-        spnGraphicsPreset.setSelection(Math.max(0, Math.min(2, prefs.getInt(KEY_PRESET, 0))));
-        spnFpsCap.setSelection(Math.max(0, Math.min(2, prefs.getInt(KEY_FPS_IDX, 0))));
+        suppressGraphicsUiEvents = true;
+        int savedPreset = prefs.getInt(KEY_PRESET, ConfigGenerator.PRESET_PERFORMANCE_720P);
+        spnGraphicsPreset.setSelection(spinnerPositionForPreset(savedPreset), false);
+        savedPerfBoostPref = prefs.getBoolean(KEY_PERF_BOOST, false);
+        spnFpsCap.setSelection(Math.max(0, Math.min(FPS_CAP_VALUES.length - 1, prefs.getInt(KEY_FPS_IDX, 0))));
         chkSkipMovies.setChecked(prefs.getBoolean(KEY_SKIP_MOVIE, true));
         chkToggleStances.setChecked(prefs.getBoolean(KEY_TOGGLE_ST, true));
         int sensX10 = Math.max(CAM_SENS_MIN_X10, Math.min(CAM_SENS_MIN_X10 + seekCameraSens.getMax(),
                 prefs.getInt(KEY_CAM_SENS, CAM_SENS_DEF_X10)));
         seekCameraSens.setProgress(sensX10 - CAM_SENS_MIN_X10);
+        suppressGraphicsUiEvents = false;
+        updatePerfBoostUiState();
         updateCameraSensLabel();
         updateViewportLabel();
 
@@ -485,7 +558,8 @@ public class LauncherActivity extends Activity
         if (selectedGameDir != null) {
             ed.putString(KEY_GAME_DIR, selectedGameDir);
         }
-        ed.putInt(KEY_PRESET, spnGraphicsPreset.getSelectedItemPosition());
+        ed.putInt(KEY_PRESET, selectedGraphicsPreset());
+        ed.putBoolean(KEY_PERF_BOOST, savedPerfBoostPref);
         ed.putInt(KEY_FPS_IDX, spnFpsCap.getSelectedItemPosition());
         ed.putBoolean(KEY_SKIP_MOVIE, chkSkipMovies.isChecked());
         ed.putBoolean(KEY_TOGGLE_ST, chkToggleStances.isChecked());
@@ -812,6 +886,7 @@ public class LauncherActivity extends Activity
         btnSelectGameDir.setEnabled(!busy);
         spnGraphicsPreset.setEnabled(!busy);
         spnFpsCap.setEnabled(!busy);
+        updatePerfBoostUiState();
         if (spnVulkanDriver != null) spnVulkanDriver.setEnabled(!busy);
         if (btnAddDriver != null)    btnAddDriver.setEnabled(!busy);
         if (btnRemoveDriver != null) {
@@ -878,7 +953,8 @@ public class LauncherActivity extends Activity
 
     private void launchEngineInLandscape() {
         if (isFinishing() || isDestroyed()) return;
-        int preset  = spnGraphicsPreset.getSelectedItemPosition();
+        int preset  = selectedGraphicsPreset();
+        boolean perfBoost = isPerformanceBoostEffective(preset);
         int fpsIdx  = Math.max(0, Math.min(FPS_CAP_VALUES.length - 1, spnFpsCap.getSelectedItemPosition()));
         int fpsCap  = FPS_CAP_VALUES[fpsIdx];
         boolean skipMovies   = chkSkipMovies.isChecked();
@@ -893,7 +969,8 @@ public class LauncherActivity extends Activity
         applyPresetSurfaceSize(preset);
 
         try {
-            ConfigGenerator.writeMobileConfigs(getFilesDir(), preset, fpsCap, panelWidth, panelHeight);
+            ConfigGenerator.writeMobileConfigs(
+                    getFilesDir(), preset, fpsCap, panelWidth, panelHeight, perfBoost);
         } catch (IOException e) {
             onEngineError("Failed writing mobile DevilEngine.ini: " + e.getMessage());
             return;
@@ -1042,7 +1119,7 @@ public class LauncherActivity extends Activity
             panelWidth  = Math.max(w, h);
             panelHeight = Math.min(w, h);
         }
-        int preset = (spnGraphicsPreset != null) ? Math.max(0, spnGraphicsPreset.getSelectedItemPosition()) : 0;
+        int preset = selectedGraphicsPreset();
         int[] render = ConfigGenerator.computeRenderSize(preset, panelWidth, panelHeight);
         holder.setFixedSize(render[0], render[1]);
         surfaceWidth  = render[0];

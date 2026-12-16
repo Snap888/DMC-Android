@@ -335,23 +335,104 @@ static void crt_strdup(CPU *c) {
 /* =========================================================================
  * Memory & Narrow String Operations
  * ========================================================================= */
+/* Overlap-safe inline copy for small buffers (1..64 bytes: FVector/FQuat/FMatrix/
+ * render-command payloads) to avoid PLT + libc dispatch overhead on ARM64.
+ * Every branch loads all source bytes into registers before any store writes to dst. */
+static inline void crt_fast_copy_bytes(uint32_t d, uint32_t s, uint32_t n) {
+    if (__builtin_expect(!d || !s || !n || d == s, 0)) return;
+    uint8_t *dp = guest_ptr(d);
+    const uint8_t *sp = guest_ptr(s);
+    if (n <= 64u) {
+        if (n <= 16u) {
+            if (n >= 8u) {
+                uint64_t a, b;
+                memcpy(&a, sp, 8u);
+                memcpy(&b, sp + n - 8u, 8u);
+                memcpy(dp, &a, 8u);
+                memcpy(dp + n - 8u, &b, 8u);
+            } else if (n >= 4u) {
+                uint32_t a, b;
+                memcpy(&a, sp, 4u);
+                memcpy(&b, sp + n - 4u, 4u);
+                memcpy(dp, &a, 4u);
+                memcpy(dp + n - 4u, &b, 4u);
+            } else {
+                uint8_t a = sp[0], b = sp[n >> 1], e = sp[n - 1u];
+                dp[0] = a; dp[n >> 1] = b; dp[n - 1u] = e;
+            }
+            return;
+        }
+        if (n <= 32u) {
+            uint64_t a0, a1, b0, b1;
+            memcpy(&a0, sp, 8u);          memcpy(&a1, sp + 8u, 8u);
+            memcpy(&b0, sp + n - 16u, 8u); memcpy(&b1, sp + n - 8u, 8u);
+            memcpy(dp, &a0, 8u);          memcpy(dp + 8u, &a1, 8u);
+            memcpy(dp + n - 16u, &b0, 8u); memcpy(dp + n - 8u, &b1, 8u);
+            return;
+        }
+        uint64_t a0, a1, a2, a3, b0, b1, b2, b3;
+        memcpy(&a0, sp +  0u, 8u); memcpy(&a1, sp +  8u, 8u);
+        memcpy(&a2, sp + 16u, 8u); memcpy(&a3, sp + 24u, 8u);
+        memcpy(&b0, sp + n - 32u, 8u); memcpy(&b1, sp + n - 24u, 8u);
+        memcpy(&b2, sp + n - 16u, 8u); memcpy(&b3, sp + n -  8u, 8u);
+        memcpy(dp +  0u, &a0, 8u); memcpy(dp +  8u, &a1, 8u);
+        memcpy(dp + 16u, &a2, 8u); memcpy(dp + 24u, &a3, 8u);
+        memcpy(dp + n - 32u, &b0, 8u); memcpy(dp + n - 24u, &b1, 8u);
+        memcpy(dp + n - 16u, &b2, 8u); memcpy(dp + n -  8u, &b3, 8u);
+        return;
+    }
+    if (__builtin_expect((uint32_t)(d - s) >= n && (uint32_t)(s - d) >= n, 1)) {
+        memcpy(dp, sp, n);
+    } else {
+        memmove(dp, sp, n);
+    }
+}
+
 static void crt_memcpy(CPU *c) {
     uint32_t d = hle_arg(c, 1), s = hle_arg(c, 2), n = hle_arg(c, 3);
-    if (d && s && n) memmove(guest_ptr(d), guest_ptr(s), n);
     hle_ret_cdecl(c, d);
+    crt_fast_copy_bytes(d, s, n);
 }
 static void crt_memmove(CPU *c) { crt_memcpy(c); }
 static void crt_memcpy_s(CPU *c) {
     uint32_t d = hle_arg(c, 1), dsz = hle_arg(c, 2), s = hle_arg(c, 3), n = hle_arg(c, 4);
     if (n == 0u) { hle_ret_cdecl(c, 0u); return; }
     if (!d || !s || n > dsz) { hle_ret_cdecl(c, EINVAL); return; }
-    memmove(guest_ptr(d), guest_ptr(s), n);
     hle_ret_cdecl(c, 0u);
+    crt_fast_copy_bytes(d, s, n);
 }
 static void crt_memset(CPU *c) {
     uint32_t d = hle_arg(c, 1), v = hle_arg(c, 2), n = hle_arg(c, 3);
-    if (d && n) memset(guest_ptr(d), (int)(v & 0xFFu), n);
     hle_ret_cdecl(c, d);
+    if (__builtin_expect(d && n, 1)) {
+        uint8_t *dp = guest_ptr(d);
+        uint8_t bv = (uint8_t)(v & 0xFFu);
+        if (n <= 64u) {
+            uint64_t pat = (uint64_t)bv * 0x0101010101010101ULL;
+            if (n <= 16u) {
+                if (n >= 8u) {
+                    memcpy(dp, &pat, 8u);
+                    memcpy(dp + n - 8u, &pat, 8u);
+                } else if (n >= 4u) {
+                    uint32_t p32 = (uint32_t)pat;
+                    memcpy(dp, &p32, 4u);
+                    memcpy(dp + n - 4u, &p32, 4u);
+                } else {
+                    dp[0] = bv; dp[n >> 1] = bv; dp[n - 1u] = bv;
+                }
+            } else if (n <= 32u) {
+                memcpy(dp, &pat, 8u); memcpy(dp + 8u, &pat, 8u);
+                memcpy(dp + n - 16u, &pat, 8u); memcpy(dp + n - 8u, &pat, 8u);
+            } else {
+                memcpy(dp +  0u, &pat, 8u); memcpy(dp +  8u, &pat, 8u);
+                memcpy(dp + 16u, &pat, 8u); memcpy(dp + 24u, &pat, 8u);
+                memcpy(dp + n - 32u, &pat, 8u); memcpy(dp + n - 24u, &pat, 8u);
+                memcpy(dp + n - 16u, &pat, 8u); memcpy(dp + n -  8u, &pat, 8u);
+            }
+        } else {
+            memset(dp, (int)bv, n);
+        }
+    }
 }
 static void crt_memcmp(CPU *c) {
     uint32_t a = hle_arg(c, 1), b = hle_arg(c, 2), n = hle_arg(c, 3);
@@ -614,19 +695,20 @@ static void crt_wcstok_s(CPU *c) { crt_wcstok_common(c, hle_arg(c, 1), hle_arg(c
 /* =========================================================================
  * ctype / wctype & Character Conversions
  * ========================================================================= */
-static void crt_isalpha(CPU *c)  { hle_ret_cdecl(c, (uint32_t)isalpha((int)(hle_arg(c, 1) & 0xFFu))); }
-static void crt_isdigit(CPU *c)  { hle_ret_cdecl(c, (uint32_t)isdigit((int)(hle_arg(c, 1) & 0xFFu))); }
-static void crt_isxdigit(CPU *c) { hle_ret_cdecl(c, (uint32_t)isxdigit((int)(hle_arg(c, 1) & 0xFFu))); }
-static void crt_isalnum(CPU *c)  { hle_ret_cdecl(c, (uint32_t)isalnum((int)(hle_arg(c, 1) & 0xFFu))); }
-static void crt_isspace(CPU *c)  { hle_ret_cdecl(c, (uint32_t)isspace((int)(hle_arg(c, 1) & 0xFFu))); }
-static void crt_islower(CPU *c)  { hle_ret_cdecl(c, (uint32_t)islower((int)(hle_arg(c, 1) & 0xFFu))); }
-static void crt_isupper(CPU *c)  { hle_ret_cdecl(c, (uint32_t)isupper((int)(hle_arg(c, 1) & 0xFFu))); }
-static void crt_isprint(CPU *c)  { hle_ret_cdecl(c, (uint32_t)isprint((int)(hle_arg(c, 1) & 0xFFu))); }
-static void crt_isgraph(CPU *c)  { hle_ret_cdecl(c, (uint32_t)isgraph((int)(hle_arg(c, 1) & 0xFFu))); }
-static void crt_ispunct(CPU *c)  { hle_ret_cdecl(c, (uint32_t)ispunct((int)(hle_arg(c, 1) & 0xFFu))); }
-static void crt_iscntrl(CPU *c)  { hle_ret_cdecl(c, (uint32_t)iscntrl((int)(hle_arg(c, 1) & 0xFFu))); }
-static void crt_tolower(CPU *c)  { hle_ret_cdecl(c, (uint32_t)tolower((int)(hle_arg(c, 1) & 0xFFu))); }
-static void crt_toupper(CPU *c)  { hle_ret_cdecl(c, (uint32_t)toupper((int)(hle_arg(c, 1) & 0xFFu))); }
+/* Inline C-locale ASCII ctype helpers (consistent with crt_setlocale -> "C" and crt_isw*) */
+static void crt_isalpha(CPU *c)  { uint32_t v = hle_arg(c, 1) & 0xFFu; uint32_t lo = v | 32u; hle_ret_cdecl(c, (lo >= 'a' && lo <= 'z') ? 1u : 0u); }
+static void crt_isdigit(CPU *c)  { uint32_t v = hle_arg(c, 1) & 0xFFu; hle_ret_cdecl(c, (v >= '0' && v <= '9') ? 1u : 0u); }
+static void crt_isxdigit(CPU *c) { uint32_t v = hle_arg(c, 1) & 0xFFu; uint32_t lo = v | 32u; hle_ret_cdecl(c, ((v >= '0' && v <= '9') || (lo >= 'a' && lo <= 'f')) ? 1u : 0u); }
+static void crt_isalnum(CPU *c)  { uint32_t v = hle_arg(c, 1) & 0xFFu; uint32_t lo = v | 32u; hle_ret_cdecl(c, ((v >= '0' && v <= '9') || (lo >= 'a' && lo <= 'z')) ? 1u : 0u); }
+static void crt_isspace(CPU *c)  { uint32_t v = hle_arg(c, 1) & 0xFFu; hle_ret_cdecl(c, (v == ' ' || (v >= '\t' && v <= '\r')) ? 1u : 0u); }
+static void crt_islower(CPU *c)  { uint32_t v = hle_arg(c, 1) & 0xFFu; hle_ret_cdecl(c, (v >= 'a' && v <= 'z') ? 1u : 0u); }
+static void crt_isupper(CPU *c)  { uint32_t v = hle_arg(c, 1) & 0xFFu; hle_ret_cdecl(c, (v >= 'A' && v <= 'Z') ? 1u : 0u); }
+static void crt_isprint(CPU *c)  { uint32_t v = hle_arg(c, 1) & 0xFFu; hle_ret_cdecl(c, (v >= 0x20u && v <= 0x7Eu) ? 1u : 0u); }
+static void crt_isgraph(CPU *c)  { uint32_t v = hle_arg(c, 1) & 0xFFu; hle_ret_cdecl(c, (v > 0x20u && v <= 0x7Eu) ? 1u : 0u); }
+static void crt_ispunct(CPU *c)  { uint32_t v = hle_arg(c, 1) & 0xFFu; uint32_t lo = v | 32u; hle_ret_cdecl(c, (v > 0x20u && v <= 0x7Eu && !(v >= '0' && v <= '9') && !(lo >= 'a' && lo <= 'z')) ? 1u : 0u); }
+static void crt_iscntrl(CPU *c)  { uint32_t v = hle_arg(c, 1) & 0xFFu; hle_ret_cdecl(c, (v < 0x20u || v == 0x7Fu) ? 1u : 0u); }
+static void crt_tolower(CPU *c)  { uint32_t a = hle_arg(c, 1); if (a == 0xFFFFFFFFu) { hle_ret_cdecl(c, a); return; } uint32_t v = a & 0xFFu; hle_ret_cdecl(c, (v >= 'A' && v <= 'Z') ? (v + 32u) : v); }
+static void crt_toupper(CPU *c)  { uint32_t a = hle_arg(c, 1); if (a == 0xFFFFFFFFu) { hle_ret_cdecl(c, a); return; } uint32_t v = a & 0xFFu; hle_ret_cdecl(c, (v >= 'a' && v <= 'z') ? (v - 32u) : v); }
 static void crt_iswascii(CPU *c) { hle_ret_cdecl(c, hle_arg(c, 1) < 128u ? 1u : 0u); }
 static void crt_iswalpha(CPU *c) { uint32_t v = hle_arg(c, 1); hle_ret_cdecl(c, v < 128u ? (uint32_t)isalpha((int)v) : 0u); }
 static void crt_iswdigit(CPU *c) { uint32_t v = hle_arg(c, 1); hle_ret_cdecl(c, (v >= '0' && v <= '9') ? 1u : 0u); }
@@ -1241,7 +1323,18 @@ static void crt_CIsin(CPU *c)   { double *s = fst(c, 0); *s = sin(*s);   c->esp 
 static void crt_CItan(CPU *c)   { double *s = fst(c, 0); *s = tan(*s);   c->esp += 4u; }
 static void crt_CIsqrt(CPU *c)  { double *s = fst(c, 0); *s = sqrt(*s);  c->esp += 4u; }
 static void crt_CIatan2(CPU *c) { double x = fpop(c); double *y = fst(c, 0); *y = atan2(*y, x); c->esp += 4u; }
-static void crt_CIpow(CPU *c)   { double e = fpop(c); double *b = fst(c, 0); *b = pow(*b, e);   c->esp += 4u; }
+static void crt_CIpow(CPU *c) {
+    double e = fpop(c);
+    double *b = fst(c, 0);
+    double x = *b;
+    /* IEEE-754 bit-exact fast paths for common exponents */
+    if (e == 2.0)                  *b = x * x;
+    else if (e == 1.0)             *b = x;
+    else if (e == 0.0)             *b = 1.0;
+    else if (e == 0.5 && x > 0.0)  *b = sqrt(x);
+    else                           *b = pow(x, e);
+    c->esp += 4u;
+}
 static void crt_CIfmod(CPU *c)  { double y = fpop(c); double *x = fst(c, 0); *x = fmod(*x, y);  c->esp += 4u; }
 
 /* MSVC SSE2 __libm_sse2_* intrinsics (XMM0 / XMM1 register calling convention!) */
@@ -1252,7 +1345,15 @@ static void crt_sse2_sinf(CPU *c)  { c->xmm[0].f32[0] = sinf(c->xmm[0].f32[0]); 
 static void crt_sse2_cosf(CPU *c)  { c->xmm[0].f32[0] = cosf(c->xmm[0].f32[0]);  c->esp += 4u; }
 static void crt_sse2_asinf(CPU *c) { c->xmm[0].f32[0] = asinf(c->xmm[0].f32[0]); c->esp += 4u; }
 static void crt_sse2_acosf(CPU *c) { c->xmm[0].f32[0] = acosf(c->xmm[0].f32[0]); c->esp += 4u; }
-static void crt_sse2_powf(CPU *c)  { c->xmm[0].f32[0] = powf(c->xmm[0].f32[0], c->xmm[1].f32[0]); c->esp += 4u; }
+static void crt_sse2_powf(CPU *c) {
+    float x = c->xmm[0].f32[0], y = c->xmm[1].f32[0];
+    if (y == 2.0f)                 c->xmm[0].f32[0] = x * x;
+    else if (y == 1.0f)            c->xmm[0].f32[0] = x;
+    else if (y == 0.0f)            c->xmm[0].f32[0] = 1.0f;
+    else if (y == 0.5f && x > 0.0f) c->xmm[0].f32[0] = sqrtf(x);
+    else                           c->xmm[0].f32[0] = powf(x, y);
+    c->esp += 4u;
+}
 
 /* =========================================================================
  * Time Functions
@@ -1406,33 +1507,166 @@ static void crt_getmainargs(CPU *c) {
     hle_ret_cdecl(c, 0u);
 }
 
+static inline int32_t crt_call_cmp(CPU *c, dmc_lifted_fn_t cmp_fn, uint32_t cmp_va,
+                                   uint32_t a_va, uint32_t b_va) {
+    push32(c, b_va);
+    push32(c, a_va);
+    push32(c, DMC_EH_FUNCLET_RET_VA);
+    if (__builtin_expect(cmp_fn != NULL, 1)) cmp_fn(c);
+    else dispatch(c, cmp_va);
+    c->esp += 8u;
+    return (int32_t)c->eax;
+}
+
+static inline void crt_swap_elem(uint8_t *base, uint32_t i, uint32_t j, uint32_t sz, uint8_t *tmp) {
+    if (i == j) return;
+    uint8_t *a = base + (size_t)i * sz;
+    uint8_t *b = base + (size_t)j * sz;
+    if (sz == 4u) {
+        uint32_t va, vb;
+        memcpy(&va, a, 4u); memcpy(&vb, b, 4u);
+        memcpy(a, &vb, 4u); memcpy(b, &va, 4u);
+    } else if (sz == 8u) {
+        uint64_t va, vb;
+        memcpy(&va, a, 8u); memcpy(&vb, b, 8u);
+        memcpy(a, &vb, 8u); memcpy(b, &va, 8u);
+    } else {
+        memcpy(tmp, a, sz);
+        memcpy(a, b, sz);
+        memcpy(b, tmp, sz);
+    }
+}
+
+static void crt_qsort_insertion(CPU *c, dmc_lifted_fn_t cmp_fn, uint32_t cmp_va,
+                                uint32_t base_va, uint8_t *base_ptr, uint32_t sz,
+                                uint32_t lo, uint32_t hi, uint8_t *tmp) {
+    for (uint32_t i = lo + 1u; i <= hi; ++i) {
+        uint32_t j = i;
+        while (j > lo && crt_call_cmp(c, cmp_fn, cmp_va,
+                                      base_va + (j - 1u) * sz,
+                                      base_va + j * sz) > 0) {
+            crt_swap_elem(base_ptr, j - 1u, j, sz, tmp);
+            j--;
+        }
+    }
+}
+
+static void crt_qsort_siftdown(CPU *c, dmc_lifted_fn_t cmp_fn, uint32_t cmp_va,
+                               uint32_t base_va, uint8_t *base_ptr, uint32_t sz,
+                               uint32_t lo, uint32_t start, uint32_t count, uint8_t *tmp) {
+    uint32_t root = start;
+    while (root * 2u + 1u < count) {
+        uint32_t child = root * 2u + 1u;
+        uint32_t best = root;
+        if (crt_call_cmp(c, cmp_fn, cmp_va,
+                         base_va + (lo + best) * sz,
+                         base_va + (lo + child) * sz) < 0) {
+            best = child;
+        }
+        if (child + 1u < count && crt_call_cmp(c, cmp_fn, cmp_va,
+                                               base_va + (lo + best) * sz,
+                                               base_va + (lo + child + 1u) * sz) < 0) {
+            best = child + 1u;
+        }
+        if (best == root) return;
+        crt_swap_elem(base_ptr, lo + root, lo + best, sz, tmp);
+        root = best;
+    }
+}
+
+static void crt_qsort_heapsort(CPU *c, dmc_lifted_fn_t cmp_fn, uint32_t cmp_va,
+                               uint32_t base_va, uint8_t *base_ptr, uint32_t sz,
+                               uint32_t lo, uint32_t hi, uint8_t *tmp) {
+    uint32_t count = hi - lo + 1u;
+    for (uint32_t start = count >> 1; start > 0u; --start) {
+        crt_qsort_siftdown(c, cmp_fn, cmp_va, base_va, base_ptr, sz, lo, start - 1u, count, tmp);
+    }
+    for (uint32_t end = count - 1u; end > 0u; --end) {
+        crt_swap_elem(base_ptr, lo, lo + end, sz, tmp);
+        crt_qsort_siftdown(c, cmp_fn, cmp_va, base_va, base_ptr, sz, lo, 0u, end, tmp);
+    }
+}
+
+/* Iterative O(N log N) Introsort (median-of-3 quicksort + heapsort fallback +
+ * insertion sort for <= 16 elements) with direct lifted comparator invocation. */
 static void crt_qsort(CPU *c) {
     uint32_t base_va = hle_arg(c, 1), n = hle_arg(c, 2), sz = hle_arg(c, 3), cmp_va = hle_arg(c, 4);
     uint32_t save_esp = c->esp + 4u;
     c->esp = save_esp;
-    if (n > 1u && sz > 0u && sz <= 512u && cmp_va) {
-        uint8_t key[512];
-        for (uint32_t i = 1u; i < n; ++i) {
-            memcpy(key, guest_ptr(base_va + i * sz), sz);
-            int32_t j = (int32_t)i - 1;
-            uint32_t tmp_va = (c->esp - sz - 16u) & ~15u;
-            c->esp = tmp_va;
-            memcpy(guest_ptr(tmp_va), key, sz);
-            while (j >= 0) {
-                uint32_t elem_va = base_va + (uint32_t)j * sz;
-                push32(c, tmp_va);
-                push32(c, elem_va);
-                push32(c, DMC_EH_FUNCLET_RET_VA);
-                dispatch(c, cmp_va);
-                c->esp += 8u;
-                if ((int32_t)c->eax <= 0) break;
-                memcpy(guest_ptr(base_va + (uint32_t)(j + 1) * sz), guest_ptr(elem_va), sz);
-                j--;
+    if (n > 1u && sz > 0u && base_va && cmp_va) {
+        uint8_t stack_tmp[512];
+        uint8_t *tmp = (sz <= sizeof(stack_tmp)) ? stack_tmp : (uint8_t *)malloc(sz);
+        if (tmp) {
+            uint8_t *base_ptr = guest_ptr(base_va);
+            dmc_lifted_fn_t cmp_fn = dmc_lookup_lifted(cmp_va);
+            uint32_t max_depth = 0u;
+            for (uint32_t t = n; t > 1u; t >>= 1) max_depth++;
+            max_depth *= 2u;
+
+            struct { uint32_t lo, hi, depth; } stk[64];
+            uint32_t sp = 0u;
+            stk[sp].lo = 0u; stk[sp].hi = n - 1u; stk[sp].depth = max_depth;
+            sp++;
+
+            while (sp > 0u) {
+                --sp;
+                uint32_t lo = stk[sp].lo;
+                uint32_t hi = stk[sp].hi;
+                uint32_t depth = stk[sp].depth;
+
+                while (hi > lo) {
+                    if (hi - lo < 16u) {
+                        crt_qsort_insertion(c, cmp_fn, cmp_va, base_va, base_ptr, sz, lo, hi, tmp);
+                        break;
+                    }
+                    if (depth == 0u) {
+                        crt_qsort_heapsort(c, cmp_fn, cmp_va, base_va, base_ptr, sz, lo, hi, tmp);
+                        break;
+                    }
+                    depth--;
+
+                    uint32_t mid = lo + ((hi - lo) >> 1);
+                    if (crt_call_cmp(c, cmp_fn, cmp_va, base_va + mid * sz, base_va + lo * sz) < 0)
+                        crt_swap_elem(base_ptr, lo, mid, sz, tmp);
+                    if (crt_call_cmp(c, cmp_fn, cmp_va, base_va + hi * sz, base_va + lo * sz) < 0)
+                        crt_swap_elem(base_ptr, lo, hi, sz, tmp);
+                    if (crt_call_cmp(c, cmp_fn, cmp_va, base_va + hi * sz, base_va + mid * sz) < 0)
+                        crt_swap_elem(base_ptr, mid, hi, sz, tmp);
+
+                    uint32_t piv_idx = hi - 1u;
+                    uint32_t piv_va  = base_va + piv_idx * sz;
+                    crt_swap_elem(base_ptr, mid, piv_idx, sz, tmp);
+
+                    uint32_t i = lo, j = piv_idx;
+                    for (;;) {
+                        do { ++i; } while (i < piv_idx && crt_call_cmp(c, cmp_fn, cmp_va, base_va + i * sz, piv_va) < 0);
+                        do { --j; } while (j > lo && crt_call_cmp(c, cmp_fn, cmp_va, base_va + j * sz, piv_va) > 0);
+                        if (i >= j) break;
+                        crt_swap_elem(base_ptr, i, j, sz, tmp);
+                    }
+                    crt_swap_elem(base_ptr, i, piv_idx, sz, tmp);
+
+                    uint32_t left_len  = (i > lo) ? (i - lo) : 0u;
+                    uint32_t right_len = (i < hi) ? (hi - i) : 0u;
+                    if (left_len > right_len) {
+                        if (left_len > 1u && sp < 64u) {
+                            stk[sp].lo = lo; stk[sp].hi = i - 1u; stk[sp].depth = depth; sp++;
+                        }
+                        if (right_len <= 1u) break;
+                        lo = i + 1u;
+                    } else {
+                        if (right_len > 1u && sp < 64u) {
+                            stk[sp].lo = i + 1u; stk[sp].hi = hi; stk[sp].depth = depth; sp++;
+                        }
+                        if (left_len <= 1u) break;
+                        hi = i - 1u;
+                    }
+                }
             }
-            memcpy(guest_ptr(base_va + (uint32_t)(j + 1) * sz), key, sz);
-            c->esp = save_esp;
+            if (tmp != stack_tmp) free(tmp);
         }
     }
+    c->esp = save_esp;
     c->eax = 0u;
 }
 
@@ -1440,16 +1674,12 @@ static void crt_bsearch(CPU *c) {
     uint32_t key_va = hle_arg(c, 1), base_va = hle_arg(c, 2), n = hle_arg(c, 3), sz = hle_arg(c, 4), cmp_va = hle_arg(c, 5);
     uint32_t save_esp = c->esp + 4u;
     c->esp = save_esp;
+    dmc_lifted_fn_t cmp_fn = cmp_va ? dmc_lookup_lifted(cmp_va) : NULL;
     uint32_t lo = 0u, hi = n, found = 0u;
     while (lo < hi) {
         uint32_t mid = lo + ((hi - lo) >> 1);
         uint32_t elem_va = base_va + mid * sz;
-        push32(c, elem_va);
-        push32(c, key_va);
-        push32(c, DMC_EH_FUNCLET_RET_VA);
-        dispatch(c, cmp_va);
-        c->esp += 8u;
-        int32_t cmp = (int32_t)c->eax;
+        int32_t cmp = crt_call_cmp(c, cmp_fn, cmp_va, key_va, elem_va);
         if (cmp == 0) { found = elem_va; break; }
         if (cmp < 0) hi = mid; else lo = mid + 1u;
     }

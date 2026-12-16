@@ -305,6 +305,25 @@
                         android:background="@drawable/bg_button_secondary"
                         android:popupBackground="@color/bg_panel" />
 
+                    <CheckBox
+                        android:id="@+id/chkPerfBoost"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="10dp"
+                        android:checked="false"
+                        android:minHeight="44dp"
+                        android:text="@string/chk_perf_boost"
+                        android:textColor="@color/text_primary"
+                        android:textSize="13sp" />
+
+                    <TextView
+                        android:id="@+id/txtPerfBoostHint"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="@string/chk_perf_boost_hint"
+                        android:textColor="@color/text_secondary"
+                        android:textSize="11sp" />
+
                     <TextView
                         android:id="@+id/txtViewportInfo"
                         android:layout_width="match_parent"

@@ -449,22 +449,92 @@ static inline void sync_signal_slot_locked(k32_handle_t *s, int broadcast) {
 #endif
 static int          g_k32_hinit = 0;
 
-/* Guest CRITICAL_SECTION -> Host Mutex Table (lock-free read fast-path) */
+/* Guest CRITICAL_SECTION -> Host Mutex Table (lock-free read fast-path).
+ * 64-byte aligned slots eliminate false sharing between unrelated hot mutexes
+ * (e.g. UE3 GMalloc vs Wwise g_csMain) on ARM64 big cores. */
 #define MAX_K32_CS 16384u
-typedef struct {
+typedef struct
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((aligned(64)))
+#endif
+{
     volatile uint32_t guest_va;
     int               in_use;
     k32_mutex_t       mu;
 } k32_cs_slot_t;
 static k32_cs_slot_t g_k32_cs[MAX_K32_CS];
 static k32_mutex_t   g_k32_cslock;
+static k32_mutex_t   g_k32_slist_lock;
+
+#if !defined(_WIN32) && defined(__aarch64__)
+/* Direct EL0 ARM64 architectural timer (cntvct_el0 / cntfrq_el0) for QPC/QPF,
+ * GetTickCount, wait accounting, and adaptive Sleep(0) backoff.
+ * Eliminates __kernel_clock_gettime vDSO/syscall overhead in UE3's render loop.
+ * Uses ISB before MRS cntvct_el0 (matching Linux arm64 vDSO) to guarantee strict
+ * monotonicity across speculative out-of-order execution. */
+static uint64_t g_k32_arm64_freq    = 0ULL; /* 0 = uninit, 1 = fallback, >=1000 = Hz */
+static uint64_t g_k32_arm64_ns_mult = 0ULL; /* ((1e9 << 32) / freq) */
+static uint64_t g_k32_arm64_ms_mult = 0ULL; /* ((1e3 << 40) / freq) */
+
+static __attribute__((noinline)) void k32_arm64_timer_init(void) {
+    uint64_t f = 0ULL;
+    __asm__ __volatile__("mrs %0, cntfrq_el0" : "=r"(f));
+    if (f >= 1000ULL) {
+        g_k32_arm64_ns_mult = (uint64_t)(((((__uint128_t)1000000000ULL) << 32) + (f >> 1)) / f);
+        g_k32_arm64_ms_mult = (uint64_t)(((((__uint128_t)1000ULL) << 40) + (f >> 1)) / f);
+        __atomic_store_n(&g_k32_arm64_freq, f, __ATOMIC_RELEASE);
+    } else {
+        __atomic_store_n(&g_k32_arm64_freq, 1ULL, __ATOMIC_RELEASE);
+    }
+}
+
+static __attribute__((noinline)) uint64_t k32_arm64_clock_mono_ns_slow(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static inline uint64_t k32_arm64_freq(void) {
+    uint64_t f = __atomic_load_n(&g_k32_arm64_freq, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(f == 0ULL, 0)) {
+        k32_arm64_timer_init();
+        f = __atomic_load_n(&g_k32_arm64_freq, __ATOMIC_ACQUIRE);
+    }
+    return f;
+}
+
+static inline uint64_t k32_arm64_cntvct(void) {
+    uint64_t v;
+    __asm__ __volatile__("isb\n\tmrs %0, cntvct_el0" : "=r"(v));
+    return v;
+}
+#endif
+
+#if !defined(_WIN32) || defined(DMC_USE_POSIX_SYNC)
+static inline uint64_t k32_mono_ns(void) {
+#if !defined(_WIN32) && defined(__aarch64__)
+    if (__builtin_expect(k32_arm64_freq() > 1ULL, 1)) {
+        return (uint64_t)(((__uint128_t)k32_arm64_cntvct() * g_k32_arm64_ns_mult) >> 32);
+    }
+    return k32_arm64_clock_mono_ns_slow();
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+#endif
+}
+#endif
 
 static void k32_tables_init(void) {
     if (g_k32_hinit) return;
     k32_lock_init(&g_k32_hlock);
     k32_lock_init(&g_k32_cslock);
+    k32_lock_init(&g_k32_slist_lock);
     memset(g_k32_handles, 0, sizeof(g_k32_handles));
     memset(g_k32_cs, 0, sizeof(g_k32_cs));
+#if !defined(_WIN32) && defined(__aarch64__)
+    k32_arm64_timer_init();
+#endif
 #ifdef DMC_USE_POSIX_SYNC
     for (uint32_t i = 0u; i < MAX_K32_HANDLES; ++i) {
         pthread_cond_init(&g_k32_slot_cv[i], NULL);
@@ -527,12 +597,13 @@ static void release_handle_slot(uint32_t h) {
 static k32_mutex_t *get_or_create_cs(uint32_t guest_va) {
     if (!guest_va) return NULL;
     /* Lock-free O(1) read fast-path: slots are never destroyed/removed while live,
-     * eliminating global g_k32_cslock contention across all 30+ UE3/Wwise/PhysX threads. */
-    uint32_t h = (guest_va >> 2) & (MAX_K32_CS - 1u);
+     * eliminating global g_k32_cslock contention across all 30+ UE3/Wwise/PhysX threads.
+     * Fibonacci hash avoids clustering on 64KB-strided heap slabs. */
+    uint32_t h = (guest_va * 2654435761u) >> 18;
     for (uint32_t step = 0; step < MAX_K32_CS; ++step) {
         uint32_t idx = (h + step) & (MAX_K32_CS - 1u);
         uint32_t va = __atomic_load_n(&g_k32_cs[idx].guest_va, __ATOMIC_ACQUIRE);
-        if (va == guest_va) {
+        if (__builtin_expect(va == guest_va, 1)) {
             return &g_k32_cs[idx].mu;
         }
         if (va == 0u) break;
@@ -1292,11 +1363,6 @@ static k32_wait_acct_t *k32_wait_acct_slot(int tid, int create) {
     }
     return NULL;
 }
-static uint64_t k32_mono_ns(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
-}
 static void k32_wait_acct_add(uint64_t ns) {
     k32_wait_acct_t *e = k32_wait_acct_slot((int)gettid(), 1);
     if (e) __atomic_add_fetch(&e->ns, ns, __ATOMIC_RELAXED);
@@ -1439,9 +1505,7 @@ static void k32_WaitForMultipleObjectsEx(CPU *c) {
 static void k32_yield_adaptive(void) {
     static __thread uint32_t t_streak;
     static __thread uint64_t t_last_exit_ns;
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    uint64_t now = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+    uint64_t now = k32_mono_ns();
     if (t_last_exit_ns != 0u && now - t_last_exit_ns < 200000ull) {
         if (t_streak < 0xFFFFFFFFu) t_streak++;
     } else {
@@ -1453,8 +1517,7 @@ static void k32_yield_adaptive(void) {
         struct timespec d = { 0, 50000L }; /* 50 us */
         nanosleep(&d, NULL);
     }
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    t_last_exit_ns = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+    t_last_exit_ns = k32_mono_ns();
 }
 #endif
 
@@ -1907,12 +1970,12 @@ static void k32_InterlockedPushEntrySList(CPU *c) {
     uint32_t old = 0u;
     if (h && entry) {
         k32_tables_init();
-        k32_lock(&g_k32_hlock);
+        k32_lock(&g_k32_slist_lock);
         old = rd32(h);
         wr32(entry, old);
         wr32(h, entry);
         wr16(h + 4u, (uint16_t)(rd16(h + 4u) + 1u));
-        k32_unlock(&g_k32_hlock);
+        k32_unlock(&g_k32_slist_lock);
     }
     hle_ret_stdcall(c, 2, old);
 }
@@ -1920,14 +1983,14 @@ static void k32_InterlockedPopEntrySList(CPU *c) {
     uint32_t h = hle_arg(c, 1), first = 0u;
     if (h) {
         k32_tables_init();
-        k32_lock(&g_k32_hlock);
+        k32_lock(&g_k32_slist_lock);
         first = rd32(h);
         if (first) {
             wr32(h, rd32(first));
             uint16_t d = rd16(h + 4u);
             if (d > 0u) wr16(h + 4u, (uint16_t)(d - 1u));
         }
-        k32_unlock(&g_k32_hlock);
+        k32_unlock(&g_k32_slist_lock);
     }
     hle_ret_stdcall(c, 1, first);
 }
@@ -1935,11 +1998,11 @@ static void k32_InterlockedFlushSList(CPU *c) {
     uint32_t h = hle_arg(c, 1), first = 0u;
     if (h) {
         k32_tables_init();
-        k32_lock(&g_k32_hlock);
+        k32_lock(&g_k32_slist_lock);
         first = rd32(h);
         wr32(h, 0u);
         wr16(h + 4u, 0u);
-        k32_unlock(&g_k32_hlock);
+        k32_unlock(&g_k32_slist_lock);
     }
     hle_ret_stdcall(c, 1, first);
 }
@@ -2033,16 +2096,35 @@ static void k32_GlobalLock(CPU *c)      { hle_ret_stdcall(c, 1, hle_arg(c, 1)); 
 static void k32_GlobalUnlock(CPU *c)    { hle_ret_stdcall(c, 1, 1u); }
 static void k32_GlobalSize(CPU *c)      { hle_ret_stdcall(c, 1, guest_msize(hle_arg(c, 1))); }
 
+static inline uint32_t k32_tls_get_inline(const CPU *c, uint32_t idx) {
+    if (__builtin_expect(!c->fs_base || idx >= DMC_TLS_MAX_SLOTS, 0)) return 0u;
+    if (__builtin_expect(idx < DMC_TLS_PRIMARY_SLOTS, 1)) {
+        return FS_RD32(c, DMC_TEB_OFF_TLS_SLOTS + idx * 4u);
+    }
+    uint32_t exp_va = FS_RD32(c, DMC_TEB_OFF_TLS_EXPANSION);
+    return exp_va ? rd32(exp_va + (idx - DMC_TLS_PRIMARY_SLOTS) * 4u) : 0u;
+}
+static inline uint32_t k32_tls_set_inline(CPU *c, uint32_t idx, uint32_t val) {
+    if (__builtin_expect(!c->fs_base || idx >= DMC_TLS_MAX_SLOTS, 0)) return 0u;
+    if (__builtin_expect(idx < DMC_TLS_PRIMARY_SLOTS, 1)) {
+        FS_WR32(c, DMC_TEB_OFF_TLS_SLOTS + idx * 4u, val);
+        return 1u;
+    }
+    uint32_t exp_va = FS_RD32(c, DMC_TEB_OFF_TLS_EXPANSION);
+    if (!exp_va) return 0u;
+    wr32(exp_va + (idx - DMC_TLS_PRIMARY_SLOTS) * 4u, val);
+    return 1u;
+}
 static void k32_TlsAlloc(CPU *c)        { hle_ret_stdcall(c, 0, dmc_tls_alloc()); }
 static void k32_TlsFree(CPU *c)         { hle_ret_stdcall(c, 1, (uint32_t)dmc_tls_free(hle_arg(c, 1))); }
-static void k32_TlsGetValue(CPU *c)     { hle_ret_stdcall(c, 1, dmc_tls_get(c, hle_arg(c, 1))); }
-static void k32_TlsSetValue(CPU *c)     { hle_ret_stdcall(c, 2, (uint32_t)dmc_tls_set(c, hle_arg(c, 1), hle_arg(c, 2))); }
+static void k32_TlsGetValue(CPU *c)     { hle_ret_stdcall(c, 1, k32_tls_get_inline(c, hle_arg(c, 1))); }
+static void k32_TlsSetValue(CPU *c)     { hle_ret_stdcall(c, 2, k32_tls_set_inline(c, hle_arg(c, 1), hle_arg(c, 2))); }
 static void k32_FlsAlloc(CPU *c)        { (void)hle_arg(c, 1); hle_ret_stdcall(c, 1, dmc_tls_alloc()); }
 static void k32_FlsFree(CPU *c)         { hle_ret_stdcall(c, 1, (uint32_t)dmc_tls_free(hle_arg(c, 1))); }
-static void k32_FlsGetValue(CPU *c)     { hle_ret_stdcall(c, 1, dmc_tls_get(c, hle_arg(c, 1))); }
-static void k32_FlsSetValue(CPU *c)     { hle_ret_stdcall(c, 2, (uint32_t)dmc_tls_set(c, hle_arg(c, 1), hle_arg(c, 2))); }
-static void k32_GetLastError(CPU *c)    { hle_ret_stdcall(c, 0, dmc_teb_get_last_error(c)); }
-static void k32_SetLastError(CPU *c)    { dmc_teb_set_last_error(c, hle_arg(c, 1)); hle_ret_stdcall(c, 1, 0u); }
+static void k32_FlsGetValue(CPU *c)     { hle_ret_stdcall(c, 1, k32_tls_get_inline(c, hle_arg(c, 1))); }
+static void k32_FlsSetValue(CPU *c)     { hle_ret_stdcall(c, 2, k32_tls_set_inline(c, hle_arg(c, 1), hle_arg(c, 2))); }
+static void k32_GetLastError(CPU *c)    { hle_ret_stdcall(c, 0, c->fs_base ? FS_RD32(c, DMC_TEB_OFF_LAST_ERROR) : 0u); }
+static void k32_SetLastError(CPU *c)    { if (c->fs_base) FS_WR32(c, DMC_TEB_OFF_LAST_ERROR, hle_arg(c, 1)); hle_ret_stdcall(c, 1, 0u); }
 static void k32_GetCurrentThreadId(CPU *c)  { hle_ret_stdcall(c, 0, FS_RD32(c, DMC_TEB_OFF_TID)); }
 static void k32_GetCurrentProcessId(CPU *c) { hle_ret_stdcall(c, 0, FS_RD32(c, DMC_TEB_OFF_PID)); }
 static void k32_GetProcessId(CPU *c)        { hle_ret_stdcall(c, 1, FS_RD32(c, DMC_TEB_OFF_PID)); }
@@ -2055,7 +2137,41 @@ static void k32_InterlockedXadd(CPU *c)     { hle_ret_stdcall(c, 2, atomic_xadd3
 static void k32_InterlockedCmpXchg(CPU *c)  { hle_ret_stdcall(c, 3, atomic_cmpxchg32(hle_arg(c, 1), hle_arg(c, 3), hle_arg(c, 2))); }
 static void k32_EncodePointer(CPU *c)       { hle_ret_stdcall(c, 1, hle_arg(c, 1) ^ 0xA5A55A5Au); }
 
+#if !defined(_WIN32) && defined(__aarch64__)
+static __attribute__((noinline)) void k32_QPC_slow(CPU *c) {
+    uint32_t out = hle_arg(c, 1);
+    uint64_t v = (k32_arm64_freq() > 1ULL) ? k32_arm64_cntvct() : k32_arm64_clock_mono_ns_slow();
+    if (out) wr64(out, v);
+    hle_ret_stdcall(c, 1, 1u);
+}
+static __attribute__((noinline)) void k32_QPF_slow(CPU *c) {
+    uint32_t out = hle_arg(c, 1);
+    uint64_t f = k32_arm64_freq();
+    if (out) wr64(out, (f > 1ULL) ? f : 1000000000ULL);
+    hle_ret_stdcall(c, 1, 1u);
+}
+static __attribute__((noinline)) void k32_GetTickCount_slow(CPU *c) {
+    uint32_t ms;
+    if (k32_arm64_freq() > 1ULL) {
+        ms = (uint32_t)(((__uint128_t)k32_arm64_cntvct() * g_k32_arm64_ms_mult) >> 40);
+    } else {
+        ms = (uint32_t)(k32_arm64_clock_mono_ns_slow() / 1000000ULL);
+    }
+    hle_ret_stdcall(c, 0, ms);
+}
+#endif
+
 static void k32_QPC(CPU *c) {
+#if !defined(_WIN32) && defined(__aarch64__)
+    if (__builtin_expect(__atomic_load_n(&g_k32_arm64_freq, __ATOMIC_RELAXED) > 1ULL, 1)) {
+        uint32_t out = hle_arg(c, 1);
+        uint64_t v = k32_arm64_cntvct();
+        if (out) wr64(out, v);
+        hle_ret_stdcall(c, 1, 1u);
+        return;
+    }
+    k32_QPC_slow(c);
+#else
     uint32_t out = hle_arg(c, 1);
     uint64_t v = 0;
 #ifdef _WIN32
@@ -2066,8 +2182,19 @@ static void k32_QPC(CPU *c) {
 #endif
     if (out) wr64(out, v);
     hle_ret_stdcall(c, 1, 1u);
+#endif
 }
 static void k32_QPF(CPU *c) {
+#if !defined(_WIN32) && defined(__aarch64__)
+    uint64_t f = __atomic_load_n(&g_k32_arm64_freq, __ATOMIC_RELAXED);
+    if (__builtin_expect(f > 1ULL, 1)) {
+        uint32_t out = hle_arg(c, 1);
+        if (out) wr64(out, f);
+        hle_ret_stdcall(c, 1, 1u);
+        return;
+    }
+    k32_QPF_slow(c);
+#else
     uint32_t out = hle_arg(c, 1);
     uint64_t v = 1000000000ULL;
 #ifdef _WIN32
@@ -2075,10 +2202,18 @@ static void k32_QPF(CPU *c) {
 #endif
     if (out) wr64(out, v);
     hle_ret_stdcall(c, 1, 1u);
+#endif
 }
 static void k32_GetTickCount(CPU *c) {
 #ifdef _WIN32
     hle_ret_stdcall(c, 0, (uint32_t)GetTickCount());
+#elif defined(__aarch64__)
+    if (__builtin_expect(__atomic_load_n(&g_k32_arm64_freq, __ATOMIC_ACQUIRE) > 1ULL, 1)) {
+        uint32_t ms = (uint32_t)(((__uint128_t)k32_arm64_cntvct() * g_k32_arm64_ms_mult) >> 40);
+        hle_ret_stdcall(c, 0, ms);
+        return;
+    }
+    k32_GetTickCount_slow(c);
 #else
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
     hle_ret_stdcall(c, 0, (uint32_t)(ts.tv_sec * 1000ULL + ts.tv_nsec / 1000000ULL));

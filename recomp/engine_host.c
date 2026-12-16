@@ -71,7 +71,8 @@ void dmc_host_get_render_size(const dmc_host_context_t *ctx, int *out_w, int *ou
     int preset = ctx ? ctx->config.graphics_preset : 0;
     int target_h = 720;
     if (preset == 1)      target_h = 900;
-    else if (preset >= 2) target_h = 1080;
+    else if (preset == 2) target_h = 1080;
+    else if (preset == 3) target_h = 540;
 
     if (target_h > sh)  target_h = sh;
     if (target_h < 360) target_h = sh;

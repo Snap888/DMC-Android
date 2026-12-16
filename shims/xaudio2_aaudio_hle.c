@@ -38,6 +38,19 @@ static inline void aud_lock_init(aud_mutex_t *m) { pthread_mutex_init(m, NULL); 
 static inline void aud_lock(aud_mutex_t *m)      { pthread_mutex_lock(m); }
 static inline void aud_unlock(aud_mutex_t *m)    { pthread_mutex_unlock(m); }
 static uint64_t aud_now_ns(void) {
+#if defined(__aarch64__)
+    static uint64_t s_cntfrq = 0ULL;
+    uint64_t freq = s_cntfrq;
+    if (__builtin_expect(freq == 0ULL, 0)) {
+        __asm__ __volatile__("mrs %0, cntfrq_el0" : "=r"(freq));
+        if (freq > 0ULL) s_cntfrq = freq;
+    }
+    if (__builtin_expect(freq > 0ULL, 1)) {
+        uint64_t ticks = 0ULL;
+        __asm__ __volatile__("mrs %0, cntvct_el0" : "=r"(ticks));
+        return (uint64_t)(((__uint128_t)ticks * 1000000000ULL) / freq);
+    }
+#endif
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
@@ -203,29 +216,73 @@ static void aud_render_bus(float *ring, uint32_t ring_samples,
     uint32_t take_frames = avail_frames < num_frames ? avail_frames : num_frames;
     float last_l = st->last_l;
     float last_r = st->last_r;
+    uint32_t ring_mask = ring_samples - 1u; /* AUD_RING_SAMPLES / AUD_BINK_RING_SAMPLES are powers of 2 */
 
-    for (uint32_t f = 0; f < take_frames; ++f) {
-        uint32_t idx = (r + f * AUD_CHANNELS) % ring_samples;
-        float sl = ring[idx];
-        float sr = ring[(idx + 1u) % ring_samples];
+    if (take_frames > 0u) {
+        uint32_t f = 0u;
+        /* Handle click-free fade-in prefix (at most AUD_FADE_FRAMES = 64 frames) */
         if (st->fade_in_rem > 0u) {
-            float k = (float)(AUD_FADE_FRAMES - st->fade_in_rem + 1u) / (float)AUD_FADE_FRAMES;
-            sl *= k;
-            sr *= k;
-            st->fade_in_rem--;
+            uint32_t fade_n = st->fade_in_rem < take_frames ? st->fade_in_rem : take_frames;
+            for (; f < fade_n; ++f) {
+                uint32_t idx = (r + f * AUD_CHANNELS) & ring_mask;
+                float sl = ring[idx];
+                float sr = ring[idx + 1u];
+                float k = (float)(AUD_FADE_FRAMES - st->fade_in_rem + 1u) / (float)AUD_FADE_FRAMES;
+                sl *= k;
+                sr *= k;
+                st->fade_in_rem--;
+                last_l = sl;
+                last_r = sr;
+                if (accumulate) {
+                    float sum_l = out_lr[f * 2u + 0u] + sl;
+                    float sum_r = out_lr[f * 2u + 1u] + sr;
+                    if (sum_l > 1.0f) sum_l = 1.0f; else if (sum_l < -1.0f) sum_l = -1.0f;
+                    if (sum_r > 1.0f) sum_r = 1.0f; else if (sum_r < -1.0f) sum_r = -1.0f;
+                    out_lr[f * 2u + 0u] = sum_l;
+                    out_lr[f * 2u + 1u] = sum_r;
+                } else {
+                    out_lr[f * 2u + 0u] = sl;
+                    out_lr[f * 2u + 1u] = sr;
+                }
+            }
         }
-        last_l = sl;
-        last_r = sr;
-        if (accumulate) {
-            float sum_l = out_lr[f * 2u + 0u] + sl;
-            float sum_r = out_lr[f * 2u + 1u] + sr;
-            if (sum_l > 1.0f) sum_l = 1.0f; else if (sum_l < -1.0f) sum_l = -1.0f;
-            if (sum_r > 1.0f) sum_r = 1.0f; else if (sum_r < -1.0f) sum_r = -1.0f;
-            out_lr[f * 2u + 0u] = sum_l;
-            out_lr[f * 2u + 1u] = sum_r;
-        } else {
-            out_lr[f * 2u + 0u] = sl;
-            out_lr[f * 2u + 1u] = sr;
+        /* Steady-state zero-division contiguous 1-or-2-chunk copy / NEON-vectorizable accumulate */
+        uint32_t rem_frames = take_frames - f;
+        if (rem_frames > 0u) {
+            uint32_t rem_samples = rem_frames * AUD_CHANNELS;
+            uint32_t start_idx = (r + f * AUD_CHANNELS) & ring_mask;
+            uint32_t part1 = ring_samples - start_idx;
+            if (part1 > rem_samples) part1 = rem_samples;
+            uint32_t part2 = rem_samples - part1;
+            float *dst = out_lr + (size_t)f * AUD_CHANNELS;
+            if (!accumulate) {
+                memcpy(dst, ring + start_idx, (size_t)part1 * sizeof(float));
+                if (part2 > 0u) {
+                    memcpy(dst + part1, ring, (size_t)part2 * sizeof(float));
+                }
+                last_l = dst[rem_samples - 2u];
+                last_r = dst[rem_samples - 1u];
+            } else {
+                const float *src1 = ring + start_idx;
+                for (uint32_t i = 0; i < part1; ++i) {
+                    float s = dst[i] + src1[i];
+                    if (s > 1.0f) s = 1.0f; else if (s < -1.0f) s = -1.0f;
+                    dst[i] = s;
+                }
+                if (part2 > 0u) {
+                    float *dst2 = dst + part1;
+                    for (uint32_t i = 0; i < part2; ++i) {
+                        float s = dst2[i] + ring[i];
+                        if (s > 1.0f) s = 1.0f; else if (s < -1.0f) s = -1.0f;
+                        dst2[i] = s;
+                    }
+                    last_l = ring[part2 - 2u];
+                    last_r = ring[part2 - 1u];
+                } else {
+                    last_l = src1[part1 - 2u];
+                    last_r = src1[part1 - 1u];
+                }
+            }
         }
     }
 
@@ -391,16 +448,15 @@ static void aaudio_start_once(void) {
 static void aaudio_start_once(void) {}
 #endif
 
-static void aud_push_float_to_bus(int bus_id, const float *interleaved_stereo, uint32_t frame_count) {
+static void aud_push_float_locked(int bus_id, const float *interleaved_stereo, uint32_t frame_count) {
     if (!interleaved_stereo || frame_count == 0u) return;
-    aud_ensure_mtx();
-    aud_lock(&g_aud_mtx);
     aaudio_start_once();
 
     float *ring = (bus_id == 1) ? g_bink_ring : g_ring;
     volatile uint32_t *pw = (bus_id == 1) ? &g_bink_ring_w : &g_ring_w;
     volatile uint32_t *pr = (bus_id == 1) ? &g_bink_ring_r : &g_ring_r;
     uint32_t ring_cap = (bus_id == 1) ? AUD_BINK_RING_SAMPLES : AUD_RING_SAMPLES;
+    uint32_t ring_mask = ring_cap - 1u;
 
     uint32_t w = __atomic_load_n(pw, __ATOMIC_RELAXED);
     uint32_t r = __atomic_load_n(pr, __ATOMIC_ACQUIRE);
@@ -410,16 +466,38 @@ static void aud_push_float_to_bus(int bus_id, const float *interleaved_stereo, u
 
     uint64_t nz = 0ULL;
     float peak = g_stat_peak_abs;
-    for (uint32_t i = 0; i < samples; ++i) {
+    if (write_s > 0u) {
+        uint32_t w_idx = w & ring_mask;
+        uint32_t part1 = ring_cap - w_idx;
+        if (part1 > write_s) part1 = write_s;
+        uint32_t part2 = write_s - part1;
+        float *dst1 = ring + w_idx;
+        for (uint32_t i = 0; i < part1; ++i) {
+            float v = interleaved_stereo[i];
+            if (v > 1.0f) v = 1.0f; else if (v < -1.0f) v = -1.0f;
+            float av = fabsf(v);
+            if (av > 1e-5f) nz++;
+            if (av > peak) peak = av;
+            dst1[i] = v;
+        }
+        if (part2 > 0u) {
+            const float *src2 = interleaved_stereo + part1;
+            for (uint32_t i = 0; i < part2; ++i) {
+                float v = src2[i];
+                if (v > 1.0f) v = 1.0f; else if (v < -1.0f) v = -1.0f;
+                float av = fabsf(v);
+                if (av > 1e-5f) nz++;
+                if (av > peak) peak = av;
+                ring[i] = v;
+            }
+        }
+    }
+    for (uint32_t i = write_s; i < samples; ++i) {
         float v = interleaved_stereo[i];
-        if (v > 1.0f) v = 1.0f;
-        else if (v < -1.0f) v = -1.0f;
+        if (v > 1.0f) v = 1.0f; else if (v < -1.0f) v = -1.0f;
         float av = fabsf(v);
         if (av > 1e-5f) nz++;
         if (av > peak) peak = av;
-        if (i < write_s) {
-            ring[(w + i) % ring_cap] = v;
-        }
     }
     g_stat_peak_abs = peak;
     if (write_s > 0u) {
@@ -436,6 +514,13 @@ static void aud_push_float_to_bus(int bus_id, const float *interleaved_stereo, u
 #endif
     __atomic_add_fetch(&g_stat_frames_pushed, frame_count, __ATOMIC_RELAXED);
     if (nz) __atomic_add_fetch(&g_stat_nonzero_samples, nz, __ATOMIC_RELAXED);
+}
+
+static void aud_push_float_to_bus(int bus_id, const float *interleaved_stereo, uint32_t frame_count) {
+    if (!interleaved_stereo || frame_count == 0u) return;
+    aud_ensure_mtx();
+    aud_lock(&g_aud_mtx);
+    aud_push_float_locked(bus_id, interleaved_stereo, frame_count);
     aud_unlock(&g_aud_mtx);
 }
 
@@ -443,7 +528,8 @@ void dmc_audio_push_float_pcm(const float *interleaved_stereo, uint32_t frame_co
     aud_push_float_to_bus(0, interleaved_stereo, frame_count);
 }
 
-static void aud_push_pcm_to_bus(int bus_id, const uint8_t *data, uint32_t bytes, uint16_t format_tag,
+/* Single-pass zero-temp-buffer fast path for 48 kHz stereo PCM16/Float (caller holds g_aud_mtx) */
+static void aud_push_pcm_locked(int bus_id, const uint8_t *data, uint32_t bytes, uint16_t format_tag,
                                 uint16_t channels, uint32_t sample_rate, uint16_t bits, float gain) {
     if (!data || bytes == 0u) return;
     if (channels == 0u) channels = 2u;
@@ -457,14 +543,113 @@ static void aud_push_pcm_to_bus(int bus_id, const uint8_t *data, uint32_t bytes,
     if (in_frames == 0u) return;
 
     int is_float = (format_tag == 3u || bits == 32u);
-    float stereo_buf[2048 * 2];
 
+    /* Hot path (99.9% of Wwise & Bink audio): 48 kHz stereo int16 or float -> direct ring write */
+    if (sample_rate == AUD_SAMPLE_RATE && channels == 2u && (bits == 16u || is_float)) {
+        aaudio_start_once();
+        float *ring = (bus_id == 1) ? g_bink_ring : g_ring;
+        volatile uint32_t *pw = (bus_id == 1) ? &g_bink_ring_w : &g_ring_w;
+        volatile uint32_t *pr = (bus_id == 1) ? &g_bink_ring_r : &g_ring_r;
+        uint32_t ring_cap = (bus_id == 1) ? AUD_BINK_RING_SAMPLES : AUD_RING_SAMPLES;
+        uint32_t ring_mask = ring_cap - 1u;
+
+        uint32_t w = __atomic_load_n(pw, __ATOMIC_RELAXED);
+        uint32_t r = __atomic_load_n(pr, __ATOMIC_ACQUIRE);
+        uint32_t samples = in_frames * AUD_CHANNELS;
+        uint32_t free_s = ring_cap - (w - r);
+        uint32_t write_s = samples < free_s ? samples : free_s;
+
+        uint64_t nz = 0ULL;
+        float peak = g_stat_peak_abs;
+        const float scale16 = gain * (1.0f / 32768.0f);
+        uint32_t w_idx = w & ring_mask;
+        uint32_t part1 = ring_cap - w_idx;
+        if (part1 > write_s) part1 = write_s;
+        uint32_t part2 = write_s - part1;
+
+        if (!is_float) {
+            const int16_t *sp = (const int16_t *)data;
+            float *dst1 = ring + w_idx;
+            for (uint32_t i = 0; i < part1; ++i) {
+                float v = (float)sp[i] * scale16;
+                if (v > 1.0f) v = 1.0f; else if (v < -1.0f) v = -1.0f;
+                float av = fabsf(v);
+                if (av > 1e-5f) nz++;
+                if (av > peak) peak = av;
+                dst1[i] = v;
+            }
+            if (part2 > 0u) {
+                const int16_t *sp2 = sp + part1;
+                for (uint32_t i = 0; i < part2; ++i) {
+                    float v = (float)sp2[i] * scale16;
+                    if (v > 1.0f) v = 1.0f; else if (v < -1.0f) v = -1.0f;
+                    float av = fabsf(v);
+                    if (av > 1e-5f) nz++;
+                    if (av > peak) peak = av;
+                    ring[i] = v;
+                }
+            }
+            for (uint32_t i = write_s; i < samples; ++i) {
+                float v = (float)sp[i] * scale16;
+                if (v > 1.0f) v = 1.0f; else if (v < -1.0f) v = -1.0f;
+                float av = fabsf(v);
+                if (av > 1e-5f) nz++;
+                if (av > peak) peak = av;
+            }
+        } else {
+            const float *fp = (const float *)data;
+            float *dst1 = ring + w_idx;
+            for (uint32_t i = 0; i < part1; ++i) {
+                float v = fp[i] * gain;
+                if (v > 1.0f) v = 1.0f; else if (v < -1.0f) v = -1.0f;
+                float av = fabsf(v);
+                if (av > 1e-5f) nz++;
+                if (av > peak) peak = av;
+                dst1[i] = v;
+            }
+            if (part2 > 0u) {
+                const float *fp2 = fp + part1;
+                for (uint32_t i = 0; i < part2; ++i) {
+                    float v = fp2[i] * gain;
+                    if (v > 1.0f) v = 1.0f; else if (v < -1.0f) v = -1.0f;
+                    float av = fabsf(v);
+                    if (av > 1e-5f) nz++;
+                    if (av > peak) peak = av;
+                    ring[i] = v;
+                }
+            }
+            for (uint32_t i = write_s; i < samples; ++i) {
+                float v = fp[i] * gain;
+                if (v > 1.0f) v = 1.0f; else if (v < -1.0f) v = -1.0f;
+                float av = fabsf(v);
+                if (av > 1e-5f) nz++;
+                if (av > peak) peak = av;
+            }
+        }
+
+        g_stat_peak_abs = peak;
+        if (write_s > 0u) {
+            __atomic_store_n(pw, w + write_s, __ATOMIC_RELEASE);
+        }
+#ifndef __ANDROID__
+        if (!__atomic_load_n(&g_ds_demand_pacing, __ATOMIC_RELAXED)) {
+            if (w + write_s - r > ring_cap / 2u) {
+                __atomic_store_n(pr, w + write_s - ring_cap / 4u, __ATOMIC_RELEASE);
+            }
+        }
+#endif
+        __atomic_add_fetch(&g_stat_frames_pushed, in_frames, __ATOMIC_RELAXED);
+        if (nz) __atomic_add_fetch(&g_stat_nonzero_samples, nz, __ATOMIC_RELAXED);
+        return;
+    }
+
+    /* Fallback path: mono/8-bit/multichannel or non-48kHz resampling */
+    float stereo_buf[2048 * 2];
     uint32_t pos = 0u;
     while (pos < in_frames) {
         uint32_t chunk = in_frames - pos;
         if (chunk > 1024u) chunk = 1024u;
 
-        /* Convert chunk to stereo float */
         float tmp[1024 * 2];
         for (uint32_t f = 0; f < chunk; ++f) {
             float l = 0.0f, r = 0.0f;
@@ -486,12 +671,9 @@ static void aud_push_pcm_to_bus(int bus_id, const uint8_t *data, uint32_t bytes,
         }
 
         if (sample_rate == AUD_SAMPLE_RATE) {
-            aud_push_float_to_bus(bus_id, tmp, chunk);
+            aud_push_float_locked(bus_id, tmp, chunk);
         } else {
-            /* Click-free continuous-phase linear resample to 48 kHz (e.g. 44.1 kHz Bink/Vorbis audio) */
             int bi = (bus_id == 1) ? 1 : 0;
-            aud_ensure_mtx();
-            aud_lock(&g_aud_mtx);
             aud_resamp_state_t *rs = &g_resamp[bi];
             if (rs->src_rate != sample_rate) {
                 rs->src_rate = sample_rate;
@@ -530,13 +712,21 @@ static void aud_push_pcm_to_bus(int bus_id, const uint8_t *data, uint32_t bytes,
             rs->prev_l = tmp[(chunk - 1u) * 2u + 0u];
             rs->prev_r = tmp[(chunk - 1u) * 2u + 1u];
             rs->has_prev = 1;
-            aud_unlock(&g_aud_mtx);
             if (out_frames > 0u) {
-                aud_push_float_to_bus(bus_id, stereo_buf, out_frames);
+                aud_push_float_locked(bus_id, stereo_buf, out_frames);
             }
         }
         pos += chunk;
     }
+}
+
+static void aud_push_pcm_to_bus(int bus_id, const uint8_t *data, uint32_t bytes, uint16_t format_tag,
+                                uint16_t channels, uint32_t sample_rate, uint16_t bits, float gain) {
+    if (!data || bytes == 0u) return;
+    aud_ensure_mtx();
+    aud_lock(&g_aud_mtx);
+    aud_push_pcm_locked(bus_id, data, bytes, format_tag, channels, sample_rate, bits, gain);
+    aud_unlock(&g_aud_mtx);
 }
 
 void dmc_audio_push_pcm(const uint8_t *data, uint32_t bytes, uint16_t format_tag,
@@ -662,16 +852,21 @@ typedef struct {
     uint32_t  last_write_end;
 } ds_buf_t;
 
-static ds_buf_t g_ds_bufs[MAX_DS_BUFFERS];
-static uint32_t g_ds8_vt_va    = 0u;
-static uint32_t g_dsbuf8_vt_va = 0u;
-static uint32_t g_ds8_obj_va   = 0u;
+static ds_buf_t  g_ds_bufs[MAX_DS_BUFFERS];
+static ds_buf_t *g_ds_hot_buf   = NULL;
+static uint32_t  g_ds8_vt_va    = 0u;
+static uint32_t  g_dsbuf8_vt_va = 0u;
+static uint32_t  g_ds8_obj_va   = 0u;
 
 static ds_buf_t *ds_find_buf(uint32_t self_va) {
     if (!self_va) return NULL;
+    if (g_ds_hot_buf && g_ds_hot_buf->in_use && g_ds_hot_buf->guest_obj_va == self_va) {
+        return g_ds_hot_buf;
+    }
     for (uint32_t i = 0; i < MAX_DS_BUFFERS; ++i) {
         if (g_ds_bufs[i].in_use && g_ds_bufs[i].guest_obj_va == self_va) {
-            return &g_ds_bufs[i];
+            g_ds_hot_buf = &g_ds_bufs[i];
+            return g_ds_hot_buf;
         }
     }
     return NULL;
@@ -762,6 +957,7 @@ static void dsb_Release(CPU *c) {
         if (b->ref_count > 0u) b->ref_count--;
         rc = b->ref_count;
         if (rc == 0u) {
+            if (b == g_ds_hot_buf) g_ds_hot_buf = NULL;
             if (b->playing && g_stat_dsound_playing > 0u) {
                 __atomic_sub_fetch(&g_stat_dsound_playing, 1u, __ATOMIC_RELAXED);
             }
@@ -1063,33 +1259,23 @@ static void dsb_Unlock(CPU *c) {
     uint32_t p1   = hle_arg(c, 2), cb1 = hle_arg(c, 3);
     uint32_t p2   = hle_arg(c, 4), cb2 = hle_arg(c, 5);
 
-    uint16_t ftag = 1u, ch = 2u, bits = 16u;
-    uint32_t rate = AUD_SAMPLE_RATE;
-    float    gain = 1.0f;
-    int      valid = 0;
-
     aud_ensure_mtx();
     aud_lock(&g_aud_mtx);
     ds_buf_t *b = ds_find_buf(self);
     if (b && !b->is_primary && b->playing) {
-        ftag  = b->format_tag;
-        ch    = b->channels;
-        rate  = b->sample_rate;
-        bits  = b->bits_per_sample;
-        gain  = b->volume_gain;
-        valid = 1;
-    }
-    aud_unlock(&g_aud_mtx);
+        uint16_t ftag = b->format_tag;
+        uint16_t ch   = b->channels;
+        uint32_t rate = b->sample_rate;
+        uint16_t bits = b->bits_per_sample;
+        float    gain = b->volume_gain;
 
-    if (valid) {
         if (p1 && cb1) {
-            dmc_audio_push_pcm((const uint8_t *)guest_ptr(p1), cb1, ftag, ch, rate, bits, gain);
+            aud_push_pcm_locked(0, (const uint8_t *)guest_ptr(p1), cb1, ftag, ch, rate, bits, gain);
         }
         if (p2 && cb2) {
-            dmc_audio_push_pcm((const uint8_t *)guest_ptr(p2), cb2, ftag, ch, rate, bits, gain);
+            aud_push_pcm_locked(0, (const uint8_t *)guest_ptr(p2), cb2, ftag, ch, rate, bits, gain);
         }
 
-        aud_lock(&g_aud_mtx);
         uint64_t unlock_now = aud_now_ns();
         uint64_t block_start = (g_prof_last_unlock_ns > g_prof_last_poll_ns) ? g_prof_last_unlock_ns : g_prof_last_poll_ns;
         if (block_start > 0ULL && unlock_now > block_start) {
@@ -1099,8 +1285,8 @@ static void dsb_Unlock(CPU *c) {
             g_prof_mix_blocks++;
         }
         g_prof_last_unlock_ns = unlock_now;
-        b = ds_find_buf(self);
-        if (b && b->guest_buf_va && b->buf_bytes > 0u) {
+
+        if (b->guest_buf_va && b->buf_bytes > 0u) {
             uint32_t wrote = 0u;
             uint32_t end_off = b->last_write_end;
             int got_end = 0;
@@ -1121,8 +1307,8 @@ static void dsb_Unlock(CPU *c) {
                 }
             }
         }
-        aud_unlock(&g_aud_mtx);
     }
+    aud_unlock(&g_aud_mtx);
     hle_ret_stdcall(c, 5, 0u);
 }
 static void ds_s1_0(CPU *c) { hle_ret_stdcall(c, 1, 0u); }
@@ -1501,6 +1687,7 @@ void dmc_xaudio2_shutdown(void) {
     if (g_aaudio_so) { dlclose(g_aaudio_so); g_aaudio_so = NULL; }
 #endif
     memset(g_ds_bufs, 0, sizeof(g_ds_bufs));
+    g_ds_hot_buf = NULL;
     g_ds8_vt_va = g_dsbuf8_vt_va = g_ds8_obj_va = 0u;
     g_xa2_vt_va = g_mvoice_vt_va = g_svoice_vt_va = g_xa2_obj_va = 0u;
     g_stat_dsound_created = g_stat_dsound_buffers = g_stat_dsound_playing = 0u;
@@ -1569,6 +1756,7 @@ static const dmc_hle_reg_entry_t k_xaudio_table[] = {
 void dmc_register_xaudio2_hle(void) {
     aud_ensure_mtx();
     memset(g_ds_bufs, 0, sizeof(g_ds_bufs));
+    g_ds_hot_buf = NULL;
     g_ds8_vt_va = g_dsbuf8_vt_va = g_ds8_obj_va = 0u;
     g_xa2_vt_va = g_mvoice_vt_va = g_svoice_vt_va = g_xa2_obj_va = 0u;
     g_stat_dsound_created = g_stat_dsound_buffers = g_stat_dsound_playing = 0u;

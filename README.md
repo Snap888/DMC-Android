@@ -1,6 +1,6 @@
 # DmC: Devil May Cry — Android Native Port (Static Recompilation)
 
-> **v0.7.10** · `arm64-v8a` · Vulkan
+> **v0.7.11** · `arm64-v8a` · Vulkan
 
 An unofficial, fan-made project that runs the **PC (Win32) version of DmC: Devil May Cry** natively on Android phones.
 The original x86-32 game code is **statically recompiled** ahead of time into C and compiled for ARM64; there is
@@ -49,7 +49,7 @@ Playable up to Mission 2 on the test device, with no crashes in long sessions.
 ### Not yet verified / known limitations
 
 - **Bloody Palace** and **Vergil's Downfall** have not been played through on device yet.
-- 3D combat reaches ~29–47 FPS on Snapdragon 870 after CPU/sync/heap passes (`0.7.4`–`0.7.9`), with dips during heavy multi-voice combat and thermal throttling; performance work is ongoing.
+- 3D combat performance has been substantially boosted in **`v0.7.11`** (NEON/registerized `NTJobCode` + 18 hot UE3 render/skinning/math TUs, fused NEON Wwise Vorbis/DSP, ARM64 `cntvct_el0` timers, D3D9 redundant-state filtering, and optional Ultra Performance 540p / Performance Boost modes); sustained heavy combat thermals continue to be tuned.
 - Primarily tested on Adreno 650 (POCO F3). Other Adreno GPUs can now try custom Turnip `.zip` drivers or **System Vulkan** from the launcher. Non-Adreno GPUs (Mali, PowerVR, Xclipse) are untested and Helio / low-end Dimensity devices likely will not work.
 - The touch HUD switches to the menu layout automatically on the front-end and after you open the pause menu.
   Real-time (in-engine) cutscenes keep the combat layout; use **Pause (Start)** to skip them.
@@ -62,15 +62,15 @@ Playable up to Mission 2 on the test device, with no crashes in long sessions.
 
 ## Features
 
-- **Native ARM64 code** — ~314,000 game functions recompiled from x86-32 to C (with all-TU direct calls and NEON-optimized Wwise DSP), plus PhysX, APEX and NTJobCode.
-- **Direct3D 9 → Vulkan** through DXVK Native, with persistent Mesa on-disk shader caching and a bundled **Mesa 26 Turnip** driver for Adreno GPUs.
+- **Native ARM64 code** — ~314,000 game functions recompiled from x86-32 to C with all-TU direct calls, registerized 128-bit NEON `-O3` codegen for `NTJobCode.dll` + 18 hot UE3 render/skinning/math/RHI TUs (`10,927` functions), and fused/native NEON Wwise audio DSP (`4,109` functions), plus PhysX and APEX.
+- **Direct3D 9 → Vulkan** through DXVK Native, with a StateBlock-safe D3D9 `DeviceStateCache`, lock-free device/proxy fast paths, ARM64 hardware EL0 timer (`cntvct_el0`) in Win32/D3D9/audio hot paths, persistent Mesa on-disk shader caching, and a bundled **Mesa 26 Turnip** driver for Adreno GPUs.
 - **Custom GPU Driver Manager (`.zip`)**
   - Import one or multiple Adrenotools-format Turnip / Adreno `.zip` drivers directly in the launcher (automatically validated for `arm64-v8a` and extracted to app-private storage)
   - Dropdown selector to switch between **Bundled Turnip**, **System Vulkan**, and any imported custom driver (with isolated per-driver shader caches and one-tap removal)
 - **Portrait launcher**
   - Pick your game folder, with integrity checks of the game executable and middleware DLLs
   - DLC detection badges
-  - Graphics presets (720p / 900p / 1080p render, hardware-upscaled to the panel)
+  - Graphics presets (**Ultra Performance 540p** / Performance 720p / Balanced 900p / High 1080p render, hardware-upscaled to the panel) plus an optional **Performance Boost** checkbox (disables dynamic shadows, heavy post-FX & APEX cloth on any preset for higher FPS and cooler thermals)
   - Frame-rate cap (60 / 30 / uncapped), camera swipe sensitivity slider (`0.3x–3.0x`), and option to skip intro movies
   - Device info card; game logo is read from your own copy of the game
 - **Landscape gameplay** with an immersive full-screen view, Android Game Mode support, and a live FPS counter.
@@ -155,7 +155,7 @@ python tools/regen_recomp.py --game-dir "D:\Games\DmC Devil May Cry"
 ```
 
 `--game-dir` is the folder that contains `Binaries/`, `DevilGame/` and `Engine/`. The script checks the SHA-256 of
-the game executable and middleware DLLs, recompiles them, and finishes by verifying that all 543 generated files are
+the game executable and middleware DLLs, recompiles them, and finishes by verifying that all 563 generated files are
 byte-identical to the tested build. If it reports differences, your game files are not the expected Steam build.
 
 ### 3. Build the APK
@@ -236,8 +236,8 @@ Key design points:
 - [x] Mission Complete results screen & offline leaderboard submission fix
 - [x] Portrait launcher, custom Vulkan/Turnip `.zip` driver manager, and context-aware touch HUD
 - [x] Touch camera swipe sensitivity setting & combat CPU/heap/sync optimization passes (`0.7.4`–`0.7.9`)
+- [x] Major 3D FPS & thermal optimization sprint (`0.7.11`): NEON/registerized `NTJobCode` + 18 hot UE3 TUs, fused NEON Wwise Vorbis/DSP, ARM64 `cntvct_el0` + D3D9 `DeviceStateCache`, Ultra Performance 540p & Performance Boost toggle
 - [ ] Verify Bloody Palace and Vergil's Downfall
-- [ ] Sustained 30+ FPS in heavy 3D combat (thermal / audio / NTJobCode optimization)
 - [ ] Controller vibration, touch HUD opacity/size/layout customization
 
 ---
