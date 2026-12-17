@@ -1,6 +1,6 @@
 # DmC: Devil May Cry — Android Native Port (Static Recompilation)
 
-> **v0.7.12** · `arm64-v8a` · Vulkan
+> **v0.7.12** · `arm64-v8a` · Vulkan · [Supported game build](#supported-game-build): PC, 27 Feb 2013
 
 An unofficial, fan-made project that runs the **PC (Win32) version of DmC: Devil May Cry** natively on Android phones.
 The original x86-32 game code is **statically recompiled** ahead of time into C and compiled for ARM64; there is
@@ -89,8 +89,35 @@ Playable well into the campaign (verified through **Mission 7**) on the test dev
 - Android **10 or newer** (API 29+), **64-bit ARM** (`arm64-v8a`)
 - **Vulkan 1.1** support; a Qualcomm **Adreno** GPU is strongly recommended
 - About **11 GB** of free storage for the game files
-- A legally purchased **PC (Steam) copy of DmC: Devil May Cry**. The launcher checks the game executable and
-  middleware DLLs against the expected Steam build, so other builds will not validate.
+- A legally purchased **PC copy of DmC: Devil May Cry** that matches the [supported game build](#supported-game-build)
+
+### Supported game build
+
+The recompiled code is tied to **one exact PC build**. This is the only supported version:
+
+| | |
+|---|---|
+| Game | *DmC: Devil May Cry* (2013), PC, 32-bit (Win32) |
+| Executable | `Binaries/Win32/DMC-DevilMayCry.exe` |
+| Build date | **27 February 2013** (14:41:50 UTC, from the executable header) |
+| Size | 45,903,360 bytes |
+| SHA-256 | `9e18a39024b2fd31d1bc43e4dc6d71f02f3a50842d3ea86a834bf29b76880d6d` |
+| DLC | Optional. Vergil's Downfall, Bloody Palace, Classic Dante, and the Bone, Samurai and Gold weapon packs are detected |
+
+The launcher also checks 15 middleware DLLs (PhysX, APEX, Bink and NTJobCode). If any file differs, validation fails
+and the game will not start.
+
+**Not supported:** other PC builds, a modified or patched executable, and console versions, including the
+*Definitive Edition* (PS4 / Xbox One).
+
+To check your copy on Windows, run this in the game folder and compare the result with the SHA-256 above:
+
+```powershell
+Get-FileHash "Binaries\Win32\DMC-DevilMayCry.exe" -Algorithm SHA256
+```
+
+"Supported" means the build the port is made for and tested with. See [Status](#status) for how much of the game has
+been verified so far.
 
 ---
 
@@ -106,7 +133,7 @@ Playable well into the campaign (verified through **Mission 7**) on the test dev
 3. Open **DmC Recomp**, tap **Grant Access** and allow *All files access*.
 4. Tap **Select Game Folder** and choose the folder that contains `Binaries/`, `DevilGame/` and `Engine/`.
    Wait for the integrity check to finish (green status).
-5. *(Optional)* In **GPU Driver (Vulkan)**, keep **Bundled Turnip**, switch to **System Vulkan**, or tap **+ Add Driver (.zip)** to import one or more custom Adrenotools Turnip `.zip` drivers and choose them from the dropdown.
+5. *(Optional)* Under **Graphics & GPU Driver**, set **Vulkan Driver**: keep **Bundled Turnip**, switch to **System Vulkan**, or tap **+ Add Driver (.zip)** to import one or more custom Adrenotools Turnip `.zip` drivers and choose them from the dropdown.
 6. Pick a graphics preset and frame-rate cap, then tap **START**. The screen rotates to landscape and the game boots.
 
 ### Wireless install with ADB (optional)
