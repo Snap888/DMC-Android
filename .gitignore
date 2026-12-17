@@ -78,3 +78,6 @@ desktop.ini
 
 # --- Local regeneration test checkout --------------------------------
 /tools/_regen_check/
+
+# --- Local-only launcher icon override (copyrighted key art) ---------
+/android/app/src/debug/res/

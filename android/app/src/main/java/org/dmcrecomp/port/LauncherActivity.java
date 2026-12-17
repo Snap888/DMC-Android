@@ -361,8 +361,13 @@ public class LauncherActivity extends Activity
                 }
             }
         });
+        View heroLogoFrame  = findViewById(R.id.heroLogoFrame);
+        if (heroLogoFrame != null) {
+            heroLogoFrame.setClipToOutline(true);
+        }
         imgGameLogo         = findViewById(R.id.imgGameLogo);
         imgLogoWatermark    = findViewById(R.id.imgLogoWatermark);
+        loadCachedLogoAsync();
         txtDeviceInfo       = findViewById(R.id.txtDeviceInfo);
         txtGamepadStatus    = findViewById(R.id.txtGamepadStatus);
 
@@ -377,13 +382,14 @@ public class LauncherActivity extends Activity
 
         ArrayAdapter<String> presetAdapter = new ArrayAdapter<>(
                 this,
-                android.R.layout.simple_spinner_dropdown_item,
+                R.layout.item_spinner_compact,
                 new String[] {
                         "Ultra Performance (540p • Max FPS)",
                         "Performance (720p • Low RAM)",
                         "Balanced (900p • APEX Cloth)",
                         "High (1080p • High Shadows)"
                 });
+        presetAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
         spnGraphicsPreset.setAdapter(presetAdapter);
         spnGraphicsPreset.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override
@@ -412,8 +418,9 @@ public class LauncherActivity extends Activity
 
         ArrayAdapter<String> fpsAdapter = new ArrayAdapter<>(
                 this,
-                android.R.layout.simple_spinner_dropdown_item,
+                R.layout.item_spinner_compact,
                 new String[] { "60 FPS (Recommended)", "30 FPS (Battery)", "Uncapped" });
+        fpsAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
         spnFpsCap.setAdapter(fpsAdapter);
 
         spnVulkanDriver.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
@@ -652,7 +659,7 @@ public class LauncherActivity extends Activity
         String abi = (Build.SUPPORTED_ABIS.length > 0) ? Build.SUPPORTED_ABIS[0] : "?";
 
         txtDeviceInfo.setText(String.format(Locale.US,
-                "Model    %s %s\nAndroid  %s (API %d)\nSoC      %s\nRAM      %.1f GB\nABI      %s\nPanel    %d × %d",
+                "%s %s • Android %s (API %d)\n%s • %.1f GB RAM • %s • %d × %d",
                 Build.MANUFACTURER, Build.MODEL,
                 Build.VERSION.RELEASE, Build.VERSION.SDK_INT,
                 soc, ramGb, abi, panelWidth, panelHeight));
@@ -665,13 +672,27 @@ public class LauncherActivity extends Activity
         txtGamepadStatus.setTextColor(getColor(physical ? R.color.status_ok : R.color.text_secondary));
     }
 
-    /** Loads the logo from the user's own DMC-DevilMayCry.exe icon resources (BYOD, never bundled). */
-    private void loadGameLogoAsync(final String dirPath) {
-        if (dirPath.equals(logoLoadedForDir)) return;
+    /** Immediately restores a previously cached user-extracted logo (if present). */
+    private void loadCachedLogoAsync() {
         ioExecutor.execute(() -> {
-            final Bitmap logo = GameLogoExtractor.loadFromGameDir(dirPath);
+            final Bitmap cached = GameLogoExtractor.loadCached(LauncherActivity.this);
+            if (cached == null) return;
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed() || logoLoadedForDir != null) return;
+                imgGameLogo.setImageBitmap(cached);
+                imgLogoWatermark.setImageBitmap(cached);
+            });
+        });
+    }
+
+    /** Loads and privately caches the logo from the user's own DMC-DevilMayCry.exe (BYOD, never bundled). */
+    private void loadGameLogoAsync(final String dirPath) {
+        if (dirPath == null || dirPath.equals(logoLoadedForDir)) return;
+        ioExecutor.execute(() -> {
+            final Bitmap logo = GameLogoExtractor.loadAndCacheFromGameDir(LauncherActivity.this, dirPath);
             if (logo == null) return;
             runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
                 logoLoadedForDir = dirPath;
                 imgGameLogo.setImageBitmap(logo);
                 imgLogoWatermark.setImageBitmap(logo);
@@ -869,8 +890,9 @@ public class LauncherActivity extends Activity
         suppressDriverSpinnerEvent = true;
         ArrayAdapter<String> adapter = new ArrayAdapter<>(
                 this,
-                android.R.layout.simple_spinner_dropdown_item,
+                R.layout.item_spinner_compact,
                 labels);
+        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
         spnVulkanDriver.setAdapter(adapter);
         spnVulkanDriver.setSelection(chosenIdx, false);
         suppressDriverSpinnerEvent = false;

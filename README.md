@@ -65,7 +65,7 @@ Playable well into the campaign (verified through **Mission 7**) on the test dev
 - **Custom GPU Driver Manager (`.zip`)**
   - Import one or multiple Adrenotools-format Turnip / Adreno `.zip` drivers directly in the launcher (automatically validated for `arm64-v8a` and extracted to app-private storage)
   - Dropdown selector to switch between **Bundled Turnip**, **System Vulkan**, and any imported custom driver (with isolated per-driver shader caches and one-tap removal)
-- **Portrait launcher**
+- **Compact portrait launcher** with an always-visible START button
   - Pick your game folder, with integrity checks of the game executable and middleware DLLs
   - DLC detection badges
   - Graphics presets (**Ultra Performance 540p** / Performance 720p / Balanced 900p / High 1080p render, hardware-upscaled to the panel) plus an optional **Performance Boost** checkbox (disables dynamic shadows, heavy post-FX & APEX cloth on any preset for higher FPS and cooler thermals)

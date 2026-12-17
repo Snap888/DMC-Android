@@ -1,35 +1,106 @@
 package org.dmcrecomp.port;
 
+import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 
 import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.RandomAccessFile;
 
 /**
  * Reads the game logo at runtime from the user's own DMC-DevilMayCry.exe
- * (largest PNG-encoded RT_ICON in the PE32 resource directory).
+ * (largest PNG-encoded RT_ICON in the PE32 resource directory) and caches
+ * the user's extracted icon in app-private storage for instant subsequent display.
  *
  * Zero-asset BYOD: nothing from the retail game is bundled in the APK; the
- * .exe is only opened read-only, and the decoded bitmap lives in memory.
+ * .exe is only opened read-only on-device.
  */
 public final class GameLogoExtractor {
 
     private static final int RT_ICON = 3;
     private static final int MAX_ICON_BYTES = 4 * 1024 * 1024;
+    private static final String CACHE_FILENAME = "cached_game_logo.png";
 
     private GameLogoExtractor() {}
 
+    /** @return previously cached user-extracted logo from app-private filesDir, or null. */
+    public static Bitmap loadCached(Context context) {
+        if (context == null) return null;
+        try {
+            File cached = new File(context.getFilesDir(), CACHE_FILENAME);
+            if (!cached.isFile() || cached.length() < 24 || cached.length() > MAX_ICON_BYTES) {
+                return null;
+            }
+            return BitmapFactory.decodeFile(cached.getAbsolutePath());
+        } catch (RuntimeException | OutOfMemoryError e) {
+            return null;
+        }
+    }
+
+    /**
+     * Extracts the largest PNG RT_ICON from the user's DMC-DevilMayCry.exe,
+     * caches the PNG bytes privately on-device for instant next-launch display,
+     * and returns the decoded Bitmap (or null if unavailable).
+     */
+    public static Bitmap loadAndCacheFromGameDir(Context context, String gameDir) {
+        byte[] png = readPngBytesFromGameDir(gameDir);
+        if (png == null) return null;
+        Bitmap bmp;
+        try {
+            bmp = BitmapFactory.decodeByteArray(png, 0, png.length);
+        } catch (RuntimeException | OutOfMemoryError e) {
+            return null;
+        }
+        if (bmp != null && context != null) {
+            saveCachedPng(context, png);
+        }
+        return bmp;
+    }
+
     /** @return the decoded logo, or null if the exe or a PNG icon cannot be found. */
     public static Bitmap loadFromGameDir(String gameDir) {
+        byte[] png = readPngBytesFromGameDir(gameDir);
+        if (png == null) return null;
+        try {
+            return BitmapFactory.decodeByteArray(png, 0, png.length);
+        } catch (RuntimeException | OutOfMemoryError e) {
+            return null;
+        }
+    }
+
+    private static byte[] readPngBytesFromGameDir(String gameDir) {
+        if (gameDir == null || gameDir.isEmpty()) return null;
         File exe = findExe(gameDir);
         if (exe == null) return null;
         try (RandomAccessFile f = new RandomAccessFile(exe, "r")) {
-            byte[] png = extractLargestPngIcon(f);
-            return (png != null) ? BitmapFactory.decodeByteArray(png, 0, png.length) : null;
+            return extractLargestPngIcon(f);
         } catch (IOException | RuntimeException | OutOfMemoryError e) {
             return null;
+        }
+    }
+
+    private static void saveCachedPng(Context context, byte[] png) {
+        File dir = context.getFilesDir();
+        if (dir == null) return;
+        File tmp = new File(dir, CACHE_FILENAME + ".tmp");
+        File dst = new File(dir, CACHE_FILENAME);
+        try (FileOutputStream fos = new FileOutputStream(tmp)) {
+            fos.write(png);
+            fos.flush();
+        } catch (IOException | SecurityException e) {
+            //noinspection ResultOfMethodCallIgnored
+            tmp.delete();
+            return;
+        }
+        if (!tmp.renameTo(dst)) {
+            //noinspection ResultOfMethodCallIgnored
+            dst.delete();
+            if (!tmp.renameTo(dst)) {
+                //noinspection ResultOfMethodCallIgnored
+                tmp.delete();
+            }
         }
     }
 

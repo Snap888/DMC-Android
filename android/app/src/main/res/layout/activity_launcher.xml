@@ -24,8 +24,9 @@
         android:layout_height="match_parent"
         android:background="@drawable/bg_launcher_gradient">
 
-        <!-- Background watermark 1: the game logo, read at runtime from the user's own
-             DMC-DevilMayCry.exe icon resources (never bundled in the APK). -->
+        <!-- Background watermark 1: default clean-room emblem before game files are
+             selected, upgraded at runtime from the user's own DMC-DevilMayCry.exe
+             icon resources once chosen (zero-asset BYOD, never bundled in APK). -->
         <ImageView
             android:id="@+id/imgLogoWatermark"
             android:layout_width="460dp"
@@ -36,7 +37,7 @@
             android:importantForAccessibility="no"
             android:rotation="-12"
             android:scaleType="fitCenter"
-            android:src="@drawable/ic_launcher" />
+            android:src="@drawable/ic_launcher_hero" />
 
         <!-- Background watermark 2: tiled diagonal "MADE BY SINN" creator watermark -->
         <org.dmcrecomp.port.WatermarkView
@@ -44,124 +45,109 @@
             android:layout_height="match_parent"
             android:importantForAccessibility="no" />
 
-        <ScrollView
-            android:id="@+id/launcherScroll"
+        <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="match_parent"
-            android:clipToPadding="false"
-            android:fillViewport="true"
-            android:overScrollMode="never"
-            android:paddingStart="18dp"
-            android:paddingTop="28dp"
-            android:paddingEnd="18dp"
-            android:paddingBottom="20dp"
-            android:scrollbars="none">
-
-            <LinearLayout
+            android:orientation="vertical">
+            <ScrollView
+                android:id="@+id/launcherScroll"
                 android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:orientation="vertical">
-
-                <!-- ===================== HERO ===================== -->
-                <FrameLayout
-                    android:layout_width="168dp"
-                    android:layout_height="168dp"
-                    android:layout_gravity="center_horizontal"
-                    android:layout_marginTop="12dp"
-                    android:background="@drawable/bg_logo_frame"
-                    android:elevation="12dp"
-                    android:padding="4dp">
-
-                    <ImageView
-                        android:id="@+id/imgGameLogo"
-                        android:layout_width="match_parent"
-                        android:layout_height="match_parent"
-                        android:contentDescription="@string/cd_game_logo"
-                        android:scaleType="centerCrop"
-                        android:src="@drawable/ic_launcher" />
-                </FrameLayout>
-
-                <TextView
-                    android:id="@+id/txtHeroTitle"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_gravity="center_horizontal"
-                    android:layout_marginTop="18dp"
-                    android:fontFamily="serif"
-                    android:letterSpacing="0.18"
-                    android:shadowColor="#CCD62839"
-                    android:shadowRadius="18"
-                    android:text="@string/launcher_title"
-                    android:textColor="@color/text_primary"
-                    android:textSize="26sp"
-                    android:textStyle="bold" />
-
-                <TextView
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_gravity="center_horizontal"
-                    android:layout_marginTop="2dp"
-                    android:fontFamily="sans-serif-condensed"
-                    android:letterSpacing="0.32"
-                    android:text="@string/launcher_tagline"
-                    android:textColor="@color/accent_crimson"
-                    android:textSize="11sp"
-                    android:textStyle="bold" />
-
-                <View
-                    android:layout_width="220dp"
-                    android:layout_height="2dp"
-                    android:layout_gravity="center_horizontal"
-                    android:layout_marginTop="12dp"
-                    android:background="@drawable/bg_accent_line" />
-
-                <TextView
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_gravity="center_horizontal"
-                    android:layout_marginTop="10dp"
-                    android:gravity="center"
-                    android:text="@string/launcher_subtitle"
-                    android:textColor="@color/text_secondary"
-                    android:textSize="11sp" />
-
-                <!-- Info chips -->
+                android:layout_height="0dp"
+                android:layout_weight="1"
+                android:clipToPadding="false"
+                android:overScrollMode="never"
+                android:paddingStart="14dp"
+                android:paddingTop="32dp"
+                android:paddingEnd="14dp"
+                android:paddingBottom="8dp"
+                android:scrollbars="none">
                 <LinearLayout
-                    android:layout_width="wrap_content"
+                    android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_gravity="center_horizontal"
-                    android:layout_marginTop="12dp"
-                    android:layout_marginBottom="18dp"
-                    android:orientation="horizontal">
-
-                    <TextView
-                        android:id="@+id/chipVersion"
-                        style="@style/LauncherChip"
-                        android:text="v0.0" />
-
-                    <TextView
-                        style="@style/LauncherChip"
-                        android:layout_marginStart="6dp"
-                        android:text="@string/chip_arch" />
-
-                    <TextView
-                        android:id="@+id/chipVulkan"
-                        style="@style/LauncherChip"
-                        android:layout_marginStart="6dp"
-                        android:text="@string/chip_vulkan" />
-                </LinearLayout>
-
+                    android:orientation="vertical">
+                    <!-- ===================== HEADER ===================== -->
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginBottom="12dp"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal">
+                        <FrameLayout
+                            android:id="@+id/heroLogoFrame"
+                            android:layout_width="84dp"
+                            android:layout_height="84dp"
+                            android:background="@drawable/bg_logo_frame"
+                            android:clipToOutline="true"
+                            android:elevation="8dp"
+                            android:foreground="@drawable/fg_logo_border">
+                            <ImageView
+                                android:id="@+id/imgGameLogo"
+                                android:layout_width="match_parent"
+                                android:layout_height="match_parent"
+                                android:contentDescription="@string/cd_game_logo"
+                                android:scaleType="centerCrop"
+                                android:src="@drawable/ic_launcher_hero" />
+                        </FrameLayout>
+                        <LinearLayout
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_marginStart="14dp"
+                            android:layout_weight="1"
+                            android:orientation="vertical">
+                            <TextView
+                                android:id="@+id/txtHeroTitle"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:fontFamily="serif"
+                                android:letterSpacing="0.08"
+                                android:maxLines="1"
+                                android:shadowColor="#CCD62839"
+                                android:shadowRadius="14"
+                                android:text="@string/launcher_title"
+                                android:textColor="@color/text_primary"
+                                android:textSize="20sp"
+                                android:textStyle="bold" />
+                            <TextView
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:fontFamily="sans-serif-condensed"
+                                android:letterSpacing="0.24"
+                                android:text="@string/launcher_tagline"
+                                android:textColor="@color/accent_crimson"
+                                android:textSize="10sp"
+                                android:textStyle="bold" />
+                            <LinearLayout
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:layout_marginTop="8dp"
+                                android:orientation="horizontal">
+                                <TextView
+                                    android:id="@+id/chipVersion"
+                                    style="@style/LauncherChip"
+                                    android:text="v0.0" />
+                                <TextView
+                                    style="@style/LauncherChip"
+                                    android:layout_marginStart="5dp"
+                                    android:text="@string/chip_arch" />
+                                <TextView
+                                    android:id="@+id/chipVulkan"
+                                    style="@style/LauncherChip"
+                                    android:layout_marginStart="5dp"
+                                    android:text="@string/chip_vulkan" />
+                            </LinearLayout>
+                        </LinearLayout>
+                    </LinearLayout>
                 <!-- ===================== STORAGE BANNER ===================== -->
                 <LinearLayout
                     android:id="@+id/storageBanner"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginBottom="12dp"
+                    android:layout_marginBottom="8dp"
                     android:background="@drawable/bg_section"
                     android:backgroundTint="#FF3A2A10"
                     android:gravity="center_vertical"
                     android:orientation="horizontal"
-                    android:padding="12dp"
+                    android:padding="10dp"
                     android:visibility="gone">
 
                     <TextView
@@ -185,411 +171,315 @@
                         android:textColor="@color/text_primary"
                         android:textSize="12sp" />
                 </LinearLayout>
-
-                <!-- ===================== GAME FOLDER ===================== -->
-                <LinearLayout style="@style/LauncherSection">
-
-                    <TextView
-                        style="@style/LauncherSectionTitle"
-                        android:text="@string/section_game_folder" />
-
-                    <Button
-                        android:id="@+id/btnSelectGameDir"
-                        android:layout_width="match_parent"
-                        android:layout_height="46dp"
-                        android:background="@drawable/bg_button_secondary"
-                        android:text="@string/btn_select_game_dir"
-                        android:textAllCaps="false"
-                        android:textColor="@color/text_primary"
-                        android:textSize="14sp"
-                        android:textStyle="bold" />
-
-                    <TextView
-                        android:id="@+id/txtGameDirStatus"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="10dp"
-                        android:text="@string/status_no_folder"
-                        android:textColor="@color/text_secondary"
-                        android:textSize="12sp" />
-                </LinearLayout>
-
-                <!-- ===================== DLC ===================== -->
-                <LinearLayout style="@style/LauncherSection">
-
-                    <TextView
-                        style="@style/LauncherSectionTitle"
-                        android:text="@string/label_dlc_section" />
-
+                    <!-- ===================== GAME FOLDER ===================== -->
                     <LinearLayout
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:orientation="horizontal">
-
+                        style="@style/LauncherSection">
                         <TextView
-                            android:id="@+id/badgeDlcVergil"
-                            style="@style/LauncherDlcBadge"
-                            android:layout_marginEnd="8dp"
-                            android:text="@string/dlc_vergil" />
-
-                        <TextView
-                            android:id="@+id/badgeDlcBloody"
-                            style="@style/LauncherDlcBadge"
-                            android:text="@string/dlc_bloody" />
-                    </LinearLayout>
-
-                    <LinearLayout
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="8dp"
-                        android:orientation="horizontal">
-
-                        <TextView
-                            android:id="@+id/badgeDlcDante"
-                            style="@style/LauncherDlcBadge"
-                            android:layout_marginEnd="8dp"
-                            android:text="@string/dlc_dante" />
-
-                        <TextView
-                            android:id="@+id/badgeDlcBone"
-                            style="@style/LauncherDlcBadge"
-                            android:text="@string/dlc_bone" />
-                    </LinearLayout>
-
-                    <LinearLayout
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="8dp"
-                        android:orientation="horizontal">
-
-                        <TextView
-                            android:id="@+id/badgeDlcSamurai"
-                            style="@style/LauncherDlcBadge"
-                            android:layout_marginEnd="8dp"
-                            android:text="@string/dlc_samurai" />
-
-                        <TextView
-                            android:id="@+id/badgeDlcGold"
-                            style="@style/LauncherDlcBadge"
-                            android:text="@string/dlc_gold" />
-                    </LinearLayout>
-                </LinearLayout>
-
-                <!-- ===================== GRAPHICS ===================== -->
-                <LinearLayout style="@style/LauncherSection">
-
-                    <TextView
-                        style="@style/LauncherSectionTitle"
-                        android:text="@string/section_graphics" />
-
-                    <TextView
-                        style="@style/LauncherFieldLabel"
-                        android:text="@string/label_preset" />
-
-                    <Spinner
-                        android:id="@+id/spnGraphicsPreset"
-                        android:layout_width="match_parent"
-                        android:layout_height="44dp"
-                        android:background="@drawable/bg_button_secondary"
-                        android:popupBackground="@color/bg_panel" />
-
-                    <TextView
-                        style="@style/LauncherFieldLabel"
-                        android:layout_marginTop="10dp"
-                        android:text="@string/label_fps_cap" />
-
-                    <Spinner
-                        android:id="@+id/spnFpsCap"
-                        android:layout_width="match_parent"
-                        android:layout_height="44dp"
-                        android:background="@drawable/bg_button_secondary"
-                        android:popupBackground="@color/bg_panel" />
-
-                    <CheckBox
-                        android:id="@+id/chkPerfBoost"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="10dp"
-                        android:checked="false"
-                        android:minHeight="44dp"
-                        android:text="@string/chk_perf_boost"
-                        android:textColor="@color/text_primary"
-                        android:textSize="13sp" />
-
-                    <TextView
-                        android:id="@+id/txtPerfBoostHint"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:text="@string/chk_perf_boost_hint"
-                        android:textColor="@color/text_secondary"
-                        android:textSize="11sp" />
-
-                    <TextView
-                        android:id="@+id/txtViewportInfo"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="10dp"
-                        android:textColor="@color/text_secondary"
-                        android:textSize="11sp" />
-                </LinearLayout>
-
-                <!-- ===================== GPU DRIVER (VULKAN) ===================== -->
-                <LinearLayout style="@style/LauncherSection">
-
-                    <TextView
-                        style="@style/LauncherSectionTitle"
-                        android:text="@string/section_driver" />
-
-                    <TextView
-                        style="@style/LauncherFieldLabel"
-                        android:text="@string/label_vulkan_driver" />
-
-                    <Spinner
-                        android:id="@+id/spnVulkanDriver"
-                        android:layout_width="match_parent"
-                        android:layout_height="44dp"
-                        android:background="@drawable/bg_button_secondary"
-                        android:popupBackground="@color/bg_panel" />
-
-                    <LinearLayout
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="10dp"
-                        android:orientation="horizontal">
-
+                            style="@style/LauncherSectionTitle"
+                            android:text="@string/section_game_folder" />
                         <Button
-                            android:id="@+id/btnAddDriver"
-                            android:layout_width="0dp"
-                            android:layout_height="42dp"
-                            android:layout_weight="1"
+                            android:id="@+id/btnSelectGameDir"
+                            android:layout_width="match_parent"
+                            android:layout_height="40dp"
                             android:background="@drawable/bg_button_secondary"
-                            android:text="@string/btn_add_driver"
+                            android:text="@string/btn_select_game_dir"
                             android:textAllCaps="false"
                             android:textColor="@color/text_primary"
                             android:textSize="13sp"
                             android:textStyle="bold" />
-
-                        <Button
-                            android:id="@+id/btnRemoveDriver"
-                            android:layout_width="wrap_content"
-                            android:layout_height="42dp"
-                            android:layout_marginStart="8dp"
-                            android:background="@drawable/bg_button_secondary"
-                            android:enabled="false"
-                            android:paddingStart="14dp"
-                            android:paddingEnd="14dp"
-                            android:text="@string/btn_remove_driver"
-                            android:textAllCaps="false"
-                            android:textColor="@color/status_err"
-                            android:textSize="13sp" />
+                        <TextView
+                            android:id="@+id/txtGameDirStatus"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="6dp"
+                            android:text="@string/status_no_folder"
+                            android:textColor="@color/text_secondary"
+                            android:textSize="11sp" />
                     </LinearLayout>
-
+                    <!-- ===================== GRAPHICS + GPU DRIVER ===================== -->
+                    <LinearLayout
+                        style="@style/LauncherSection">
+                        <TextView
+                            style="@style/LauncherSectionTitle"
+                            android:text="@string/section_graphics" />
+                        <LinearLayout
+                            style="@style/LauncherFieldRow">
+                            <TextView
+                                style="@style/LauncherFieldLabel"
+                                android:text="@string/label_preset" />
+                            <Spinner
+                                android:id="@+id/spnGraphicsPreset"
+                                style="@style/LauncherSpinner" />
+                        </LinearLayout>
+                        <LinearLayout
+                            style="@style/LauncherFieldRow">
+                            <TextView
+                                style="@style/LauncherFieldLabel"
+                                android:text="@string/label_fps_cap" />
+                            <Spinner
+                                android:id="@+id/spnFpsCap"
+                                style="@style/LauncherSpinner" />
+                        </LinearLayout>
+                        <LinearLayout
+                            style="@style/LauncherFieldRow">
+                            <TextView
+                                style="@style/LauncherFieldLabel"
+                                android:text="@string/label_vulkan_driver" />
+                            <Spinner
+                                android:id="@+id/spnVulkanDriver"
+                                style="@style/LauncherSpinner" />
+                        </LinearLayout>
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:orientation="horizontal">
+                            <Button
+                                android:id="@+id/btnAddDriver"
+                                android:layout_width="0dp"
+                                android:layout_height="38dp"
+                                android:layout_weight="1"
+                                android:background="@drawable/bg_button_secondary"
+                                android:text="@string/btn_add_driver"
+                                android:textAllCaps="false"
+                                android:textColor="@color/text_primary"
+                                android:textSize="12sp"
+                                android:textStyle="bold" />
+                            <Button
+                                android:id="@+id/btnRemoveDriver"
+                                android:layout_width="wrap_content"
+                                android:layout_height="38dp"
+                                android:layout_marginStart="6dp"
+                                android:background="@drawable/bg_button_secondary"
+                                android:enabled="false"
+                                android:paddingStart="12dp"
+                                android:paddingEnd="12dp"
+                                android:text="@string/btn_remove_driver"
+                                android:textAllCaps="false"
+                                android:textColor="@color/status_err"
+                                android:textSize="12sp" />
+                        </LinearLayout>
+                        <TextView
+                            android:id="@+id/txtDriverStatus"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="5dp"
+                            android:textColor="@color/text_secondary"
+                            android:textSize="11sp" />
+                        <CheckBox
+                            android:id="@+id/chkPerfBoost"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:checked="false"
+                            android:minHeight="40dp"
+                            android:text="@string/chk_perf_boost"
+                            android:textColor="@color/text_primary"
+                            android:textSize="12sp" />
+                        <TextView
+                            android:id="@+id/txtPerfBoostHint"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="0dp"
+                            android:text="@string/chk_perf_boost_hint"
+                            android:textColor="@color/text_secondary"
+                            android:textSize="11sp" />
+                        <TextView
+                            android:id="@+id/txtViewportInfo"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="4dp"
+                            android:textColor="@color/text_secondary"
+                            android:textSize="11sp" />
+                    </LinearLayout>
+                    <!-- ===================== CONTROLS ===================== -->
+                    <LinearLayout
+                        style="@style/LauncherSection">
+                        <TextView
+                            style="@style/LauncherSectionTitle"
+                            android:text="@string/section_options" />
+                        <CheckBox
+                            android:id="@+id/chkSkipMovies"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:checked="true"
+                            android:minHeight="40dp"
+                            android:text="@string/chk_skip_movies"
+                            android:textColor="@color/text_primary"
+                            android:textSize="12sp" />
+                        <CheckBox
+                            android:id="@+id/chkToggleStances"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:checked="true"
+                            android:minHeight="40dp"
+                            android:text="@string/chk_toggle_stances"
+                            android:textColor="@color/text_primary"
+                            android:textSize="12sp" />
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="40dp"
+                            android:gravity="center_vertical"
+                            android:orientation="horizontal">
+                            <TextView
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:text="@string/camera_sens_label"
+                                android:textColor="@color/text_primary"
+                                android:textSize="12sp" />
+                            <SeekBar
+                                android:id="@+id/seekCameraSens"
+                                android:layout_width="0dp"
+                                android:layout_height="40dp"
+                                android:layout_weight="1"
+                                android:max="27"
+                                android:progress="7"
+                                android:contentDescription="@string/camera_sens_hint"
+                                android:progressTint="@color/accent_crimson"
+                                android:thumbTint="@color/accent_crimson" />
+                            <TextView
+                                android:id="@+id/txtCameraSensValue"
+                                android:layout_width="36dp"
+                                android:layout_height="wrap_content"
+                                android:gravity="end"
+                                android:textColor="@color/accent_crimson"
+                                android:textSize="12sp"
+                                android:textStyle="bold" />
+                        </LinearLayout>
+                        <TextView
+                            android:id="@+id/txtGamepadStatus"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="2dp"
+                            android:text="@string/gamepad_touch"
+                            android:textColor="@color/text_secondary"
+                            android:textSize="11sp" />
+                    </LinearLayout>
+                    <!-- ===================== DLC ===================== -->
+                    <LinearLayout
+                        style="@style/LauncherSection">
+                        <TextView
+                            style="@style/LauncherSectionTitle"
+                            android:text="@string/label_dlc_section" />
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="0dp"
+                            android:orientation="horizontal">
+                            <TextView
+                                android:id="@+id/badgeDlcVergil"
+                                style="@style/LauncherDlcBadge"
+                                android:layout_marginEnd="6dp"
+                                android:text="@string/dlc_vergil" />
+                            <TextView
+                                android:id="@+id/badgeDlcBloody"
+                                style="@style/LauncherDlcBadge"
+                                android:layout_marginEnd="6dp"
+                                android:text="@string/dlc_bloody" />
+                            <TextView
+                                android:id="@+id/badgeDlcDante"
+                                style="@style/LauncherDlcBadge"
+                                android:text="@string/dlc_dante" />
+                        </LinearLayout>
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="6dp"
+                            android:orientation="horizontal">
+                            <TextView
+                                android:id="@+id/badgeDlcBone"
+                                style="@style/LauncherDlcBadge"
+                                android:layout_marginEnd="6dp"
+                                android:text="@string/dlc_bone" />
+                            <TextView
+                                android:id="@+id/badgeDlcSamurai"
+                                style="@style/LauncherDlcBadge"
+                                android:layout_marginEnd="6dp"
+                                android:text="@string/dlc_samurai" />
+                            <TextView
+                                android:id="@+id/badgeDlcGold"
+                                style="@style/LauncherDlcBadge"
+                                android:text="@string/dlc_gold" />
+                        </LinearLayout>
+                    </LinearLayout>
+                    <!-- ===================== DEVICE ===================== -->
+                    <LinearLayout
+                        style="@style/LauncherSection">
+                        <TextView
+                            style="@style/LauncherSectionTitle"
+                            android:text="@string/section_device" />
+                        <TextView
+                            android:id="@+id/txtDeviceInfo"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:lineSpacingExtra="2dp"
+                            android:textColor="@color/text_secondary"
+                            android:textSize="11sp" />
+                    </LinearLayout>
+                    <!-- ===================== CREDIT ===================== -->
                     <TextView
-                        android:id="@+id/txtDriverStatus"
-                        android:layout_width="match_parent"
+                        android:id="@+id/txtMadeBy"
+                        android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:layout_marginTop="8dp"
-                        android:textColor="@color/text_secondary"
-                        android:textSize="11sp" />
-
+                        android:layout_gravity="center_horizontal"
+                        android:fontFamily="cursive"
+                        android:shadowColor="#AAD62839"
+                        android:shadowRadius="12"
+                        android:text="@string/made_by"
+                        android:textColor="@color/text_primary"
+                        android:textSize="20sp"
+                        android:textStyle="bold" />
                     <TextView
-                        android:layout_width="match_parent"
+                        android:id="@+id/txtCopyright"
+                        android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:layout_marginTop="4dp"
-                        android:text="@string/hint_custom_driver"
+                        android:layout_gravity="center_horizontal"
+                        android:text="@string/copyright_fmt"
                         android:textColor="@color/text_secondary"
                         android:textSize="10sp" />
                 </LinearLayout>
-
-                <!-- ===================== CONTROLS ===================== -->
-                <LinearLayout style="@style/LauncherSection">
-
-                    <TextView
-                        style="@style/LauncherSectionTitle"
-                        android:text="@string/section_options" />
-
-                    <CheckBox
-                        android:id="@+id/chkSkipMovies"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:checked="true"
-                        android:minHeight="44dp"
-                        android:text="@string/chk_skip_movies"
-                        android:textColor="@color/text_primary"
-                        android:textSize="13sp" />
-
-                    <CheckBox
-                        android:id="@+id/chkToggleStances"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:checked="true"
-                        android:minHeight="44dp"
-                        android:text="@string/chk_toggle_stances"
-                        android:textColor="@color/text_primary"
-                        android:textSize="13sp" />
-
-                    <LinearLayout
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="8dp"
-                        android:gravity="center_vertical"
-                        android:orientation="horizontal">
-
-                        <TextView
-                            android:layout_width="0dp"
-                            android:layout_height="wrap_content"
-                            android:layout_weight="1"
-                            android:text="@string/camera_sens_label"
-                            android:textColor="@color/text_primary"
-                            android:textSize="13sp" />
-
-                        <TextView
-                            android:id="@+id/txtCameraSensValue"
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:textColor="@color/accent_crimson"
-                            android:textSize="13sp"
-                            android:textStyle="bold" />
-                    </LinearLayout>
-
-                    <SeekBar
-                        android:id="@+id/seekCameraSens"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:max="27"
-                        android:minHeight="40dp"
-                        android:progress="7"
-                        android:progressTint="@color/accent_crimson"
-                        android:thumbTint="@color/accent_crimson" />
-
-                    <TextView
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:text="@string/camera_sens_hint"
-                        android:textColor="@color/text_secondary"
-                        android:textSize="11sp" />
-
-                    <TextView
-                        android:id="@+id/txtGamepadStatus"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="6dp"
-                        android:text="@string/gamepad_touch"
-                        android:textColor="@color/text_secondary"
-                        android:textSize="12sp" />
-                </LinearLayout>
-
-                <!-- ===================== DEVICE ===================== -->
-                <LinearLayout style="@style/LauncherSection">
-
-                    <TextView
-                        style="@style/LauncherSectionTitle"
-                        android:text="@string/section_device" />
-
-                    <TextView
-                        android:id="@+id/txtDeviceInfo"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:lineSpacingExtra="3dp"
-                        android:textColor="@color/text_secondary"
-                        android:textSize="12sp"
-                        android:typeface="monospace" />
-                </LinearLayout>
-
-                <!-- ===================== LAUNCH ===================== -->
+            </ScrollView>
+            <!-- ===================== LAUNCH BAR (pinned, always visible) ===================== -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="@drawable/bg_launch_bar"
+                android:orientation="vertical"
+                android:paddingStart="14dp"
+                android:paddingTop="8dp"
+                android:paddingEnd="14dp"
+                android:paddingBottom="14dp">
                 <TextView
                     android:id="@+id/txtEngineStatus"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="6dp"
+                    android:ellipsize="end"
                     android:gravity="center"
+                    android:maxLines="6"
                     android:text="@string/status_ready_idle"
                     android:textColor="@color/text_secondary"
-                    android:textSize="12sp" />
-
+                    android:textSize="11sp" />
                 <ProgressBar
                     android:id="@+id/launchProgress"
                     style="?android:attr/progressBarStyleHorizontal"
                     android:layout_width="match_parent"
                     android:layout_height="6dp"
-                    android:layout_marginTop="10dp"
+                    android:layout_marginTop="6dp"
                     android:max="100"
                     android:progressTint="@color/accent_crimson"
                     android:visibility="gone" />
-
                 <Button
                     android:id="@+id/btnStart"
                     android:layout_width="match_parent"
-                    android:layout_height="58dp"
-                    android:layout_marginTop="12dp"
+                    android:layout_height="50dp"
+                    android:layout_marginTop="6dp"
                     android:background="@drawable/bg_button_primary"
-                    android:elevation="8dp"
                     android:enabled="false"
                     android:letterSpacing="0.22"
                     android:text="@string/btn_start"
                     android:textColor="@color/text_primary"
-                    android:textSize="18sp"
+                    android:textSize="17sp"
                     android:textStyle="bold" />
-
-                <TextView
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="8dp"
-                    android:gravity="center"
-                    android:text="@string/hint_rotate"
-                    android:textColor="@color/text_secondary"
-                    android:textSize="11sp" />
-
-                <!-- ===================== FOOTER / CREDIT ===================== -->
-                <View
-                    android:layout_width="match_parent"
-                    android:layout_height="0dp"
-                    android:layout_weight="1"
-                    android:minHeight="24dp" />
-
-                <View
-                    android:layout_width="160dp"
-                    android:layout_height="1dp"
-                    android:layout_gravity="center_horizontal"
-                    android:layout_marginTop="20dp"
-                    android:background="@drawable/bg_accent_line" />
-
-                <TextView
-                    android:id="@+id/txtMadeBy"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_gravity="center_horizontal"
-                    android:layout_marginTop="12dp"
-                    android:fontFamily="cursive"
-                    android:shadowColor="#AAD62839"
-                    android:shadowRadius="12"
-                    android:text="@string/made_by"
-                    android:textColor="@color/text_primary"
-                    android:textSize="26sp"
-                    android:textStyle="bold" />
-
-                <TextView
-                    android:id="@+id/txtCopyright"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_gravity="center_horizontal"
-                    android:layout_marginTop="2dp"
-                    android:letterSpacing="0.08"
-                    android:text="@string/copyright_fmt"
-                    android:textColor="@color/text_secondary"
-                    android:textSize="11sp" />
-
-                <TextView
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="10dp"
-                    android:alpha="0.7"
-                    android:gravity="center"
-                    android:text="@string/disclaimer"
-                    android:textColor="@color/text_secondary"
-                    android:textSize="9sp" />
             </LinearLayout>
-        </ScrollView>
+        </LinearLayout>
     </FrameLayout>
 
     <!-- Layer 3: Multi-Touch Landscape Action-Combat XInput Overlay -->
