@@ -69,15 +69,14 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-          cache: pip
 
       - name: Install recomp generator dependencies
         run: python -m pip install --upgrade pefile capstone
 
       - name: Apply pinned pcrecomp lifting patch
         run: |
-          git -C tools/pcrecomp apply --check shims/third_party/patches/pcrecomp-lift32_cpu.patch
-          git -C tools/pcrecomp apply shims/third_party/patches/pcrecomp-lift32_cpu.patch
+          git -C tools/pcrecomp apply --check ../../shims/third_party/patches/pcrecomp-lift32_cpu.patch
+          git -C tools/pcrecomp apply ../../shims/third_party/patches/pcrecomp-lift32_cpu.patch
 
       - name: Generate and verify lifted game sources
         run: |
