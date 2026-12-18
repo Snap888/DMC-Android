@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       game_artifact_run_id:
-        description: "Optional Actions run ID containing a private DmC game-data artifact"
+        description: "Actions run ID containing a private DmC game-data artifact"
         required: false
         type: string
       game_artifact_name:
@@ -25,8 +25,21 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  source-check:
+    name: Validate repository build scripts
+    if: ${{ github.event_name != 'workflow_dispatch' }}
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+      - name: Validate Python build tooling
+        run: python3 -m compileall -q tools
+      - name: Check repository whitespace
+        run: git diff --check
+
   build-debug-apk:
     name: Generate game code and build ARM64 Debug APK
+    if: ${{ github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-22.04
     timeout-minutes: 180
     steps:
@@ -36,8 +49,8 @@ jobs:
           submodules: recursive
           fetch-depth: 0
 
-      - name: Download private game-data artifact (optional)
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.game_artifact_run_id != '' }}
+      - name: Download private game-data artifact
+        if: ${{ inputs.game_artifact_run_id != '' }}
         uses: actions/download-artifact@v4
         with:
           name: ${{ inputs.game_artifact_name }}
@@ -62,7 +75,7 @@ jobs:
               exit 0
             fi
           fi
-          echo "::error::Original DmC PC files are missing. Supply a private Actions artifact containing Binaries/Win32/DMC-DevilMayCry.exe via workflow_dispatch (game_artifact_run_id + game_artifact_name), or make the game folder available in the runner workspace."
+          echo "::error::No original DmC game files found. Start this workflow with game_artifact_run_id pointing to a run that contains the private dmc-game-input artifact. The artifact must preserve the game folder structure (Binaries/, DevilGame/, Engine/)."
           exit 1
 
       - name: Set up Python for deterministic recomp generation
