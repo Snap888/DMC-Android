@@ -12,6 +12,7 @@
         android:required="true" />
 
     <application
+        android:name=".DmcLoggingApplication"
         android:allowBackup="false"
         android:appCategory="game"
         android:isGame="true"
