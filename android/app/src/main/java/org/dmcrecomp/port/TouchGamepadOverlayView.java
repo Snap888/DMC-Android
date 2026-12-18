@@ -34,16 +34,25 @@ import java.util.Map;
  *   - Floating/minimal luminous virtual stick (Move / Menu Navigation)
  *   - Upper Curved Cyan Wing  : 1-Tap Angel Lift (LT + X) + Angel Boost warm-up
  *   - Right Curved Orange Wing: 1-Tap Demon Pull (RT + X) (supports hold for doors/anchors)
+ *   - Far-Left Weapon Swap Stack (55 ms min-pulse D-Pad taps):
+ *       Swap Gun (DPAD_UP: Ebony & Ivory / Revenant / Kablooey),
+ *       Swap Angel (DPAD_LEFT: Osiris / Aquila),
+ *       Swap Demon (DPAD_RIGHT: Arbiter / Eryx)
+ *   - Left Stance Mode Triggers (Tap to toggle lock / Hold >=240ms for momentary):
+ *       Angel Mode (pure LT — Angelic floors, Angel Boost, full-button Angel stance),
+ *       Demon Mode (pure RT — Demonic floors, full-button Demon stance)
  *
  * Right Thumb Zone:
- *   - Hero Sword Ring         : Human Light Melee (Y — Rebellion, resets grace stance)
+ *   - Hero Sword Ring         : Human Light Melee (Y — Rebellion, or LT/RT+Y when stance locked)
  *   - Inner Radial Arc        : Dodge/Evade (RB — inherits Angel Boost / Demon Evade),
- *                               Twin Pistols (X — resets grace stance),
- *                               Heavy/Launcher/Interact (B — inherits Angel/Demon special in combo flow),
- *                               Jump/Confirm (A)
- *   - Outer Action Arc        : 1-Tap Angel Attack (LT + Y — Osiris/Aquila combo),
- *                               1-Tap Demon Attack (RT + Y — Arbiter/Eryx combo + hold charge),
- *                               Devil Trigger Flame Orb (L3 + R3)
+ *                               Twin Pistols (X — or LT/RT+X when stance locked),
+ *                               Heavy/Launcher/Interact (B — inherits Angel/Demon special),
+ *                               Jump/Confirm (A — LT+A Angel Boost when Angel stance active)
+ *   - Outer Action Arc        : Devil Trigger Flame Orb (L3 + R3),
+ *                               1-Tap Angel Attack (LT + Y — Osiris/Aquila light),
+ *                               1-Tap Angel Heavy  (LT + B — Osiris Prop / Aquila Throw),
+ *                               1-Tap Demon Attack (RT + Y — Arbiter/Eryx light + charge),
+ *                               1-Tap Demon Heavy  (RT + B — Eryx Uppercut/Stomp + charge / Arbiter Tremor)
  *
  * Top-Center Utility:
  *   - Pause Menu (crimson double-bar/sliders -> OnCustomPauseListener, never hideable)
@@ -88,6 +97,39 @@ public class TouchGamepadOverlayView extends View {
     private static final int  MAX_MENU_DEPTH     = 4;
     private static final float SNAP_GRID_STEP    = 0.02f;
 
+    /* Weapon / ability unlock bitmask for optional "Hide Unacquired Weapon Buttons" */
+    private static final int UNLOCK_ANGEL_DEMON = 1 << 0; /* M2+: Arbiter, Osiris, Lift, Pull, LT/RT Stance */
+    private static final int UNLOCK_SWAP_DEMON  = 1 << 1; /* M7+ (Ch8): Eryx (D-Pad Right) */
+    private static final int UNLOCK_DEVIL_TRIG  = 1 << 2; /* M9+ (Ch9b): Devil Trigger (L3+R3) */
+    private static final int UNLOCK_SWAP_ANGEL  = 1 << 3; /* M11+ (Ch11): Aquila (D-Pad Left) */
+    private static final int UNLOCK_SWAP_GUN    = 1 << 4; /* M12+ (Ch12): Revenant / M16 Kablooey (D-Pad Up) */
+    private static final int UNLOCK_ALL         = UNLOCK_ANGEL_DEMON | UNLOCK_SWAP_DEMON
+                                                | UNLOCK_DEVIL_TRIG | UNLOCK_SWAP_ANGEL | UNLOCK_SWAP_GUN;
+
+    private static final String[] CAMPAIGN_MISSION_NAMES = new String[] {
+        null,
+        "Mission 1 — Found",
+        "Mission 2 — Home Truths",
+        "Mission 3 — Bloodline",
+        "Mission 4 — Under Watch",
+        "Mission 5 — Virility",
+        "Mission 6 — Secret Ingredient",
+        "Mission 7 — Overturn",
+        "Mission 8 — Eyeless",
+        "Mission 9 — Devil Inside",
+        "Mission 10 — Bad News",
+        "Mission 11 — The Order",
+        "Mission 12 — Under Siege",
+        "Mission 13 — Devil's Dalliance",
+        "Mission 14 — Last Dance",
+        "Mission 15 — The Trade",
+        "Mission 16 — The Plan",
+        "Mission 17 — Furnace of Souls",
+        "Mission 18 — Demon's Den",
+        "Mission 19 — Face of the Demon",
+        "Mission 20 — The End"
+    };
+
     /* Stance constants for the Smart Chord Sequencer */
     private static final int STANCE_NONE  = 0;
     private static final int STANCE_ANGEL = 1; /* LT = 255 */
@@ -98,23 +140,31 @@ public class TouchGamepadOverlayView extends View {
     private static final long CHORD_MIN_PULSE_MS     = 55L;  /* Guarantee fast flicks never drop */
     private static final long CHORD_RELEASE_TRAIL_MS = 45L;  /* Release X/Y cleanly before LT/RT */
     private static final long GRACE_ATTACK_MS        = 420L; /* Multi-hit Osiris/Arbiter combo window */
-    private static final long GRACE_ANGEL_LIFT_MS    = 400L; /* Allows Jump -> Lift -> Dodge Angel Boost */
-    private static final long GRACE_DEMON_PULL_MS    = 150L; /* Short trail after Demon Pull */
+    private static final long GRACE_ANGEL_LIFT_MS      = 400L; /* Allows Jump -> Lift -> Dodge Angel Boost */
+    private static final long GRACE_DEMON_PULL_MS      = 150L; /* Short trail after Demon Pull */
+    private static final long STANCE_HOLD_THRESHOLD_MS = 240L; /* Tap <240ms toggles LT/RT lock; hold is momentary */
 
     /* Control IDs */
-    private static final int ID_ANGEL_LIFT   = 1;  /* Curved cyan wing:   LT + X */
-    private static final int ID_DEMON_PULL   = 2;  /* Curved orange wing: RT + X */
-    private static final int ID_HUMAN_SWORD  = 3;  /* Hero white ring:    Y (Rebellion) */
-    private static final int ID_DODGE        = 4;  /* Inner arc:          RB (or LT/RT+RB) */
-    private static final int ID_GUN          = 5;  /* Inner arc:          X (Human gun) */
-    private static final int ID_HEAVY        = 6;  /* Inner arc:          B (or LT/RT+B) */
-    private static final int ID_JUMP         = 7;  /* Inner arc:          A */
-    private static final int ID_ANGEL_ATTACK = 8;  /* Outer arc cyan:     LT + Y */
-    private static final int ID_DEMON_ATTACK = 9;  /* Outer arc orange:   RT + Y */
-    private static final int ID_DEVIL_TRIG   = 10; /* Outer arc crimson:  L3 + R3 */
-    private static final int ID_PAUSE        = 11; /* Menu bottom-center: START */
-    private static final int ID_MENU         = 12; /* Top-center right:   BACK */
-    private static final int ID_CUSTOM_PAUSE = 16; /* Top-center crimson: Pause Sidebar */
+    private static final int ID_ANGEL_LIFT   = 1;  /* Curved cyan wing:    LT + X */
+    private static final int ID_DEMON_PULL   = 2;  /* Curved orange wing:  RT + X */
+    private static final int ID_HUMAN_SWORD  = 3;  /* Hero white ring:     Y (Rebellion) */
+    private static final int ID_DODGE        = 4;  /* Inner arc:           RB (or LT/RT+RB) */
+    private static final int ID_GUN          = 5;  /* Inner arc:           X (Human gun) */
+    private static final int ID_HEAVY        = 6;  /* Inner arc:           B (or LT/RT+B) */
+    private static final int ID_JUMP         = 7;  /* Inner arc:           A */
+    private static final int ID_ANGEL_ATTACK = 8;  /* Outer arc cyan:      LT + Y */
+    private static final int ID_DEMON_ATTACK = 9;  /* Outer arc orange:    RT + Y */
+    private static final int ID_DEVIL_TRIG   = 10; /* Outer arc crimson:   L3 + R3 */
+    private static final int ID_PAUSE        = 11; /* Menu bottom-center:  START */
+    private static final int ID_MENU         = 12; /* Top-center right:    BACK */
+    private static final int ID_CYCLE_GUN    = 13; /* Far-left top:        DPAD_UP (Swap Gun) */
+    private static final int ID_CYCLE_ANGEL  = 14; /* Far-left mid:        DPAD_LEFT (Swap Angel) */
+    private static final int ID_CYCLE_DEMON  = 15; /* Far-left bottom:     DPAD_RIGHT (Swap Demon) */
+    private static final int ID_CUSTOM_PAUSE = 16; /* Top-center crimson:  Pause Sidebar */
+    private static final int ID_ANGEL_HEAVY  = 17; /* Outer arc cyan:      LT + B */
+    private static final int ID_DEMON_HEAVY  = 18; /* Outer arc orange:    RT + B */
+    private static final int ID_STANCE_ANGEL = 32; /* Left stance trigger: Pure LT (tap toggle / hold) */
+    private static final int ID_STANCE_DEMON = 33; /* Left stance trigger: Pure RT (tap toggle / hold) */
 
     /* MENU layout */
     private static final int ID_NAV_UP       = 20;
@@ -149,6 +199,13 @@ public class TouchGamepadOverlayView extends View {
     private static final int ICON_GLYPH        = 15; /* TouchCtrl.label drawn as text */
     private static final int ICON_CUSTOM_PAUSE = 16; /* crimson double-bar/sliders pause */
     private static final int ICON_NONE         = 17;
+    private static final int ICON_SWAP_GUN     = 18; /* Single pistol + swap arrows + top ▲ pip */
+    private static final int ICON_SWAP_ANGEL   = 19; /* Angel scythe + swap arrows + left ◀ pip */
+    private static final int ICON_SWAP_DEMON   = 20; /* Demon axe + swap arrows + right ▶ pip */
+    private static final int ICON_ANGEL_HEAVY  = 21; /* Cyan twin-crescent cleave (LT+B) */
+    private static final int ICON_DEMON_HEAVY  = 22; /* Orange crushing heavy shockwave cleave (RT+B) */
+    private static final int ICON_STANCE_ANGEL = 23; /* Angel Halo + diamond crest (Pure LT) */
+    private static final int ICON_STANCE_DEMON = 24; /* Demon Horns + crest (Pure RT) */
 
     /* Palette matching Desain C ("Dual-Thumb Stance Wings") */
     private static final int COL_WHITE   = Color.rgb(240, 245, 255);
@@ -183,6 +240,9 @@ public class TouchGamepadOverlayView extends View {
         final boolean resetsGrace;   /* Human Sword & Gun cancel lingering Angel/Demon grace */
         final boolean inheritsGrace; /* Heavy & Dodge tint & inherit lingering stance */
         final boolean isHero;
+        boolean isStanceMod;         /* Pure LT/RT Stance trigger (tap toggle / hold) */
+        boolean needsMinPulse;       /* Guarantee CHORD_MIN_PULSE_MS on quick taps (D-Pad weapon swaps) */
+        int requiredUnlock = 0;      /* UNLOCK_* bit required when hideUnacquiredWeapons is ON */
         int modes = M_COMBAT;        /* layouts this control appears in */
         String label;                /* ICON_GLYPH text */
         float iconRot;               /* ICON_CHEVRON rotation (degrees) */
@@ -205,8 +265,9 @@ public class TouchGamepadOverlayView extends View {
 
         /* Live input & Smart Chord state */
         boolean pressed;
+        boolean stanceWasLockedOnDown;
         long pressedAtMs;
-        long chordLeadUntilMs;    /* Timestamp when LT/RT pre-hold finishes and X/Y fires */
+        long chordLeadUntilMs;    /* Timestamp when LT/RT pre-hold finishes and X/Y/B fires */
         long pulseHoldUntilMs;    /* Minimum pulse guarantee for ultra-fast taps */
 
         TouchCtrl(int id, String key, String displayName, int icon, int accentColor,
@@ -249,14 +310,50 @@ public class TouchGamepadOverlayView extends View {
             this.modes = m;
             return this;
         }
+
+        TouchCtrl stanceMod() {
+            this.isStanceMod = true;
+            return this;
+        }
+
+        TouchCtrl minPulse() {
+            this.needsMinPulse = true;
+            return this;
+        }
+
+        TouchCtrl requires(int unlockBit) {
+            this.requiredUnlock = unlockBit;
+            return this;
+        }
     }
 
     private final TouchCtrl[] controls = new TouchCtrl[] {
         /* Left curved wing paddles (1-Tap Grapple: Angel Lift & Demon Pull) */
         new TouchCtrl(ID_ANGEL_LIFT, "angel_lift", "Angel Lift", ICON_ANGEL_WING, COL_ANGEL, true,
-                STANCE_ANGEL, GamepadInputMapper.XINPUT_X, GRACE_ANGEL_LIFT_MS, false, false, false),
+                STANCE_ANGEL, GamepadInputMapper.XINPUT_X, GRACE_ANGEL_LIFT_MS, false, false, false)
+                .requires(UNLOCK_ANGEL_DEMON),
         new TouchCtrl(ID_DEMON_PULL, "demon_pull", "Demon Pull", ICON_DEMON_FLAME, COL_DEMON, true,
-                STANCE_DEMON, GamepadInputMapper.XINPUT_X, GRACE_DEMON_PULL_MS, false, false, false),
+                STANCE_DEMON, GamepadInputMapper.XINPUT_X, GRACE_DEMON_PULL_MS, false, false, false)
+                .requires(UNLOCK_ANGEL_DEMON),
+
+        /* Far-left weapon swap stack (D-Pad Up/Left/Right with 55 ms min pulse) */
+        new TouchCtrl(ID_CYCLE_GUN, "cycle_gun", "Swap Gun (D-Pad ↑)", ICON_SWAP_GUN, COL_SILVER, false,
+                STANCE_NONE, GamepadInputMapper.XINPUT_DPAD_UP, 0L, false, false, false)
+                .minPulse().requires(UNLOCK_SWAP_GUN),
+        new TouchCtrl(ID_CYCLE_ANGEL, "cycle_angel", "Swap Angel (D-Pad ←)", ICON_SWAP_ANGEL, COL_ANGEL, false,
+                STANCE_NONE, GamepadInputMapper.XINPUT_DPAD_LEFT, 0L, false, false, false)
+                .minPulse().requires(UNLOCK_SWAP_ANGEL),
+        new TouchCtrl(ID_CYCLE_DEMON, "cycle_demon", "Swap Demon (D-Pad →)", ICON_SWAP_DEMON, COL_DEMON, false,
+                STANCE_NONE, GamepadInputMapper.XINPUT_DPAD_RIGHT, 0L, false, false, false)
+                .minPulse().requires(UNLOCK_SWAP_DEMON),
+
+        /* Left stance triggers: Pure Angel (LT) & Demon (RT) — Tap toggles lock, Hold is momentary */
+        new TouchCtrl(ID_STANCE_ANGEL, "stance_angel", "Angel Mode (LT)", ICON_STANCE_ANGEL, COL_ANGEL, false,
+                STANCE_ANGEL, 0, 0L, false, false, false)
+                .stanceMod().requires(UNLOCK_ANGEL_DEMON),
+        new TouchCtrl(ID_STANCE_DEMON, "stance_demon", "Demon Mode (RT)", ICON_STANCE_DEMON, COL_DEMON, false,
+                STANCE_DEMON, 0, 0L, false, false, false)
+                .stanceMod().requires(UNLOCK_ANGEL_DEMON),
 
         /* Right hero + inner radial combat arc */
         new TouchCtrl(ID_HUMAN_SWORD, "human_sword", "Melee (Sword)", ICON_SWORD, COL_WHITE, false,
@@ -270,14 +367,22 @@ public class TouchGamepadOverlayView extends View {
         new TouchCtrl(ID_JUMP, "jump", "Jump", ICON_JUMP, COL_WHITE, false,
                 STANCE_NONE, GamepadInputMapper.XINPUT_A, 0L, false, false, false),
 
-        /* Right outer arc (1-Tap Angel Attack, 1-Tap Demon Attack, Devil Trigger) */
-        new TouchCtrl(ID_ANGEL_ATTACK, "angel_attack", "Angel Attack", ICON_ANGEL_SCYTHE, COL_ANGEL, false,
-                STANCE_ANGEL, GamepadInputMapper.XINPUT_Y, GRACE_ATTACK_MS, false, false, false),
-        new TouchCtrl(ID_DEMON_ATTACK, "demon_attack", "Demon Attack", ICON_DEMON_AXE, COL_DEMON, false,
-                STANCE_DEMON, GamepadInputMapper.XINPUT_Y, GRACE_ATTACK_MS, false, false, false),
+        /* Right outer arc (Devil Trigger + 1-Tap Angel Attack/Heavy + 1-Tap Demon Attack/Heavy) */
         new TouchCtrl(ID_DEVIL_TRIG, "devil_trigger", "Devil Trigger", ICON_DT_FLAME, COL_CRIMSON, false,
                 STANCE_NONE, GamepadInputMapper.XINPUT_LEFT_THUMB | GamepadInputMapper.XINPUT_RIGHT_THUMB,
-                0L, false, false, false),
+                0L, false, false, false).requires(UNLOCK_DEVIL_TRIG),
+        new TouchCtrl(ID_ANGEL_ATTACK, "angel_attack", "Angel Attack (LT+Y)", ICON_ANGEL_SCYTHE, COL_ANGEL, false,
+                STANCE_ANGEL, GamepadInputMapper.XINPUT_Y, GRACE_ATTACK_MS, false, false, false)
+                .requires(UNLOCK_ANGEL_DEMON),
+        new TouchCtrl(ID_ANGEL_HEAVY, "angel_heavy", "Angel Heavy (LT+B)", ICON_ANGEL_HEAVY, COL_ANGEL, false,
+                STANCE_ANGEL, GamepadInputMapper.XINPUT_B, GRACE_ATTACK_MS, false, false, false)
+                .requires(UNLOCK_ANGEL_DEMON),
+        new TouchCtrl(ID_DEMON_ATTACK, "demon_attack", "Demon Attack (RT+Y)", ICON_DEMON_AXE, COL_DEMON, false,
+                STANCE_DEMON, GamepadInputMapper.XINPUT_Y, GRACE_ATTACK_MS, false, false, false)
+                .requires(UNLOCK_ANGEL_DEMON),
+        new TouchCtrl(ID_DEMON_HEAVY, "demon_heavy", "Demon Heavy (RT+B)", ICON_DEMON_HEAVY, COL_DEMON, false,
+                STANCE_DEMON, GamepadInputMapper.XINPUT_B, GRACE_ATTACK_MS, false, false, false)
+                .requires(UNLOCK_ANGEL_DEMON),
 
         /* Top-center utility buttons: Pause Menu (crimson) + BACK/Menu bars (silver) */
         new TouchCtrl(ID_CUSTOM_PAUSE, HudLayoutConfig.KEY_CUSTOM_PAUSE, "Pause Menu",
@@ -386,10 +491,11 @@ public class TouchGamepadOverlayView extends View {
     private static final float CAM_FULL_VEL_DPMS   = 0.8f;
     private static final float CAM_MIN_VEL_DPMS    = 0.012f;
 
-    /* Smart Chord Sequencer state */
+    /* Smart Chord Sequencer & Stance Lock state */
     private boolean comboFlowGraceEnabled = true; /* Bound to Launcher/Pause checkbox */
     private int activeGraceStance = STANCE_NONE;
     private long graceUntilMs = 0L;
+    private int lockedStance = STANCE_NONE;       /* Explicit player-toggled LT/RT lock */
     private int lastSentStance = STANCE_NONE;
 
     /* One-shot XInput pulse (used by Pause Sidebar's Game Pause / Back buttons) */
@@ -444,6 +550,8 @@ public class TouchGamepadOverlayView extends View {
     private int manualMode = -1;          /* >= 0 while the player overrides via the chip */
     private int userMenuDepth = 0;        /* > 0 while a player-opened pause/skip menu is up */
     private int lastUiContext = 0;
+    private int detectedStage = NativeEngineBridge.STAGE_NONE;
+    private boolean hideUnacquiredWeapons = false;
     private boolean ctxPolling = false;
     private final Runnable ctxPollRunnable = new Runnable() {
         @Override
@@ -548,14 +656,108 @@ public class TouchGamepadOverlayView extends View {
 
     public void setHudLayoutConfig(HudLayoutConfig config) {
         this.hudConfig = (config != null) ? config : new HudLayoutConfig();
+        this.hideUnacquiredWeapons = this.hudConfig.hideUnacquiredWeapons;
         int newOverride = normalizeModeOverride(this.hudConfig.hudModeOverride);
         if (newOverride != this.persistentModeOverride) {
             this.persistentModeOverride = newOverride;
             this.manualMode = -1;
         }
+        refreshDetectedStage();
+        enforceStageUnlockBounds();
         applyLayout();
         refreshMode();
         invalidate();
+    }
+
+    public int getDetectedStage() {
+        return detectedStage;
+    }
+
+    public int refreshDetectedStage() {
+        try {
+            detectedStage = NativeEngineBridge.nativeGetCurrentStage();
+        } catch (UnsatisfiedLinkError ignored) {
+        }
+        return detectedStage;
+    }
+
+    public void setHideUnacquiredWeapons(boolean hide) {
+        if (this.hideUnacquiredWeapons == hide) return;
+        this.hideUnacquiredWeapons = hide;
+        if (hudConfig != null) {
+            hudConfig.hideUnacquiredWeapons = hide;
+        }
+        refreshDetectedStage();
+        enforceStageUnlockBounds();
+        invalidate();
+    }
+
+    /** Human-readable label for a stage ID returned by NativeEngineBridge.nativeGetCurrentStage(). */
+    public static String formatStageLabel(int stage) {
+        if (stage >= 1 && stage < CAMPAIGN_MISSION_NAMES.length && CAMPAIGN_MISSION_NAMES[stage] != null) {
+            return CAMPAIGN_MISSION_NAMES[stage];
+        }
+        if (stage == NativeEngineBridge.STAGE_BLOODY_PALACE) {
+            return "Bloody Palace";
+        }
+        if (stage > NativeEngineBridge.STAGE_VERGIL_BASE && stage <= NativeEngineBridge.STAGE_VERGIL_BASE + 6) {
+            return "Vergil's Downfall — Mission " + (stage - NativeEngineBridge.STAGE_VERGIL_BASE);
+        }
+        if (stage == NativeEngineBridge.STAGE_TRAINING) {
+            return "Training (Dojo)";
+        }
+        if (stage > NativeEngineBridge.STAGE_SECRET_BASE && stage <= NativeEngineBridge.STAGE_SECRET_BASE + 21) {
+            return "Secret Mission " + (stage - NativeEngineBridge.STAGE_SECRET_BASE);
+        }
+        return "Menu / Unknown";
+    }
+
+    /** Computes which weapon/ability groups are unlocked by/during the given stage. */
+    private static int computeStageUnlockMask(int stage) {
+        /* Front-end, unknown map, Bloody Palace, Training, or Secret Missions: never hide weapons. */
+        if (stage <= NativeEngineBridge.STAGE_NONE
+                || stage == NativeEngineBridge.STAGE_BLOODY_PALACE
+                || stage == NativeEngineBridge.STAGE_TRAINING
+                || stage > NativeEngineBridge.STAGE_SECRET_BASE) {
+            return UNLOCK_ALL;
+        }
+        /* Vergil's Downfall DLC (M1..M5: Yamato + Angel/Demon/Lift/Pull; M6: + Doppelganger DT & D-Pad) */
+        if (stage > NativeEngineBridge.STAGE_VERGIL_BASE && stage <= NativeEngineBridge.STAGE_VERGIL_BASE + 6) {
+            int dlcMission = stage - NativeEngineBridge.STAGE_VERGIL_BASE;
+            return (dlcMission >= 6) ? UNLOCK_ALL : UNLOCK_ANGEL_DEMON;
+        }
+        /* Main Campaign Missions 1..20 (verified from DefaultGame.ini & UPK tutorials):
+         *   M1 (Ch1):     Rebellion + Ebony & Ivory only
+         *   M2+ (Ch2):    + Arbiter, Osiris, Angel Lift, Demon Pull
+         *   M7+ (Ch8):    + Eryx (Swap Demon / D-Pad Right)
+         *   M9+ (Ch9b):   + Devil Trigger (L3+R3)
+         *   M11+ (Ch11):  + Aquila (Swap Angel / D-Pad Left)
+         *   M12+ (Ch12):  + Revenant (+ M16 Kablooey -> Swap Gun / D-Pad Up) */
+        int mask = 0;
+        if (stage >= 2)  mask |= UNLOCK_ANGEL_DEMON;
+        if (stage >= 7)  mask |= UNLOCK_SWAP_DEMON;
+        if (stage >= 9)  mask |= UNLOCK_DEVIL_TRIG;
+        if (stage >= 11) mask |= UNLOCK_SWAP_ANGEL;
+        if (stage >= 12) mask |= UNLOCK_SWAP_GUN;
+        return mask;
+    }
+
+    private boolean isControlStageAllowed(TouchCtrl c) {
+        if (editMode || !hideUnacquiredWeapons || c.requiredUnlock == 0) {
+            return true;
+        }
+        int mask = computeStageUnlockMask(detectedStage);
+        return (mask & c.requiredUnlock) == c.requiredUnlock;
+    }
+
+    private void enforceStageUnlockBounds() {
+        if (!hideUnacquiredWeapons) return;
+        int mask = computeStageUnlockMask(detectedStage);
+        if ((mask & UNLOCK_ANGEL_DEMON) == 0) {
+            lockedStance = STANCE_NONE;
+            activeGraceStance = STANCE_NONE;
+            graceUntilMs = 0L;
+        }
     }
 
     public HudLayoutConfig getHudLayoutConfig() {
@@ -704,10 +906,17 @@ public class TouchGamepadOverlayView extends View {
     private void pollUiContext() {
         if (externalPaused || editMode) return;
         int ctx;
+        int stage = detectedStage;
         try {
             ctx = NativeEngineBridge.nativeGetUiContext();
+            stage = NativeEngineBridge.nativeGetCurrentStage();
         } catch (UnsatisfiedLinkError e) {
             return;
+        }
+        boolean stageChanged = (stage != detectedStage);
+        if (stageChanged) {
+            detectedStage = stage;
+            enforceStageUnlockBounds();
         }
         if (ctx != lastUiContext) {
             /* Movie started/stopped or the persistent map changed underneath us:
@@ -717,6 +926,9 @@ public class TouchGamepadOverlayView extends View {
             manualMode = -1;
         }
         refreshMode();
+        if (stageChanged && hideUnacquiredWeapons) {
+            invalidate();
+        }
     }
 
     private int computeAutoMode() {
@@ -912,6 +1124,7 @@ public class TouchGamepadOverlayView extends View {
         pointerToCtrl.clear();
         for (TouchCtrl c : controls) {
             c.pressed = false;
+            c.stanceWasLockedOnDown = false;
             c.pressedAtMs = 0L;
             c.chordLeadUntilMs = 0L;
             c.pulseHoldUntilMs = 0L;
@@ -926,6 +1139,7 @@ public class TouchGamepadOverlayView extends View {
         camRY = 0;
         activeGraceStance = STANCE_NONE;
         graceUntilMs = 0L;
+        lockedStance = STANCE_NONE;
         lastSentStance = STANCE_NONE;
     }
 
@@ -982,20 +1196,35 @@ public class TouchGamepadOverlayView extends View {
         setDefaultWing(ID_ANGEL_LIFT, wingIn, wingOut, -98f, 52f);
         setDefaultWing(ID_DEMON_PULL, wingIn, wingOut, -38f, 52f);
 
+        /* ---- Far-Left 3 Weapon Swap Micro-Rings (Below Top-Left HP/DT Bars) ---- */
+        float swapX = u * 0.84f;
+        float swapR = u * 0.45f;
+        setDefaultCircle(ID_CYCLE_GUN,   swapX, u * 2.52f, swapR);
+        setDefaultCircle(ID_CYCLE_ANGEL, swapX, u * 3.60f, swapR);
+        setDefaultCircle(ID_CYCLE_DEMON, swapX, u * 4.68f, swapR);
+
+        /* ---- Left Stance Triggers (Pure LT Angel / Pure RT Demon — Tap Toggle or Hold) ---- */
+        float stX = u * 2.00f;
+        float stR = u * 0.44f;
+        setDefaultCircle(ID_STANCE_ANGEL, stX, u * 2.98f, stR);
+        setDefaultCircle(ID_STANCE_DEMON, stX, u * 4.14f, stR);
+
         /* ---- Bottom-Right: Hero Sword + Inner 4-Action Radial Arc ---- */
         float heroR  = u * 1.04f;
         float actR   = u * 0.66f;
-        float skillR = u * 0.66f;
+        float skillR = u * 0.62f;
         setDefaultCircle(ID_HUMAN_SWORD,  w - u * 1.88f, h - u * 1.72f, heroR);
         setDefaultCircle(ID_DODGE,        w - u * 4.18f, h - u * 1.48f, actR);
         setDefaultCircle(ID_GUN,          w - u * 3.82f, h - u * 3.04f, actR);
         setDefaultCircle(ID_HEAVY,        w - u * 2.62f, h - u * 4.06f, actR);
         setDefaultCircle(ID_JUMP,         w - u * 1.12f, h - u * 3.94f, actR);
 
-        /* ---- Bottom-Right Outer Arc: 1-Tap Angel/Demon Attacks + Devil Trigger ---- */
-        setDefaultCircle(ID_DEVIL_TRIG,   w - u * 5.76f, h - u * 1.46f, u * 0.62f);
-        setDefaultCircle(ID_ANGEL_ATTACK, w - u * 5.46f, h - u * 3.16f, skillR);
-        setDefaultCircle(ID_DEMON_ATTACK, w - u * 4.22f, h - u * 4.68f, skillR);
+        /* ---- Bottom-Right Outer Arc: Devil Trigger + Cyan Angel (Y/B) + Orange Demon (Y/B) ---- */
+        setDefaultCircle(ID_DEVIL_TRIG,   w - u * 5.76f, h - u * 1.46f, u * 0.60f);
+        setDefaultCircle(ID_ANGEL_ATTACK, w - u * 5.52f, h - u * 3.04f, skillR);
+        setDefaultCircle(ID_ANGEL_HEAVY,  w - u * 4.64f, h - u * 4.48f, skillR);
+        setDefaultCircle(ID_DEMON_ATTACK, w - u * 3.04f, h - u * 5.62f, skillR);
+        setDefaultCircle(ID_DEMON_HEAVY,  w - u * 1.32f, h - u * 5.56f, skillR);
 
         /* ---- Top-Center: Pause Menu (crimson) + BACK/Menu bars (silver) ---- */
         float topY = u * 0.76f;
@@ -1274,6 +1503,7 @@ public class TouchGamepadOverlayView extends View {
 
         for (TouchCtrl c : controls) {
             if (!inActiveMode(c)) continue;
+            if (!isControlStageAllowed(c)) continue;
             boolean ghost = editMode && !c.effVisible;
             if (!c.effVisible && !editMode) continue;
             float alpha = ghost ? 0.25f : c.effOpacity;
@@ -1452,12 +1682,18 @@ public class TouchGamepadOverlayView extends View {
 
     private void drawCircleControl(Canvas canvas, TouchCtrl c, int liveStance, long now,
                                    float alpha, boolean ghost) {
-        boolean engaged = !editMode && (c.pressed || now < c.pulseHoldUntilMs);
+        boolean stanceLockedHere = !editMode && c.isStanceMod && lockedStance == c.chordStance;
+        boolean engaged = !editMode && (c.pressed || now < c.pulseHoldUntilMs || stanceLockedHere);
         boolean stanceWarm = (c.chordStance != STANCE_NONE && liveStance == c.chordStance);
 
         int ringColor = c.accentColor;
-        if (c.inheritsGrace && !engaged && liveStance != STANCE_NONE) {
-            ringColor = (liveStance == STANCE_ANGEL) ? COL_ANGEL : COL_DEMON;
+        if (!engaged && !editMode) {
+            if (c.inheritsGrace && liveStance != STANCE_NONE) {
+                ringColor = (liveStance == STANCE_ANGEL) ? COL_ANGEL : COL_DEMON;
+            } else if (lockedStance != STANCE_NONE && (c.id == ID_HUMAN_SWORD || c.id == ID_GUN
+                    || (c.id == ID_JUMP && lockedStance == STANCE_ANGEL))) {
+                ringColor = (lockedStance == STANCE_ANGEL) ? COL_ANGEL : COL_DEMON;
+            }
         }
         int cr = Color.red(ringColor);
         int cg = Color.green(ringColor);
@@ -1484,11 +1720,12 @@ public class TouchGamepadOverlayView extends View {
         strokePaint.setColor(Color.argb(scaleAlpha(strokeAlpha, alpha), cr, cg, cb));
         canvas.drawCircle(c.cx, c.cy, c.r, strokePaint);
 
-        /* Delicate inner concentric hairline for Hero Sword, Devil Trigger & Custom Pause */
-        if (c.isHero || c.id == ID_DEVIL_TRIG || c.id == ID_CUSTOM_PAUSE) {
-            strokePaint.setStrokeWidth(Math.max(1.0f, 0.55f * dp));
-            strokePaint.setColor(Color.argb(scaleAlpha(engaged ? 150 : 68, alpha), cr, cg, cb));
-            canvas.drawCircle(c.cx, c.cy, c.r * 0.86f, strokePaint);
+        /* Delicate inner concentric hairline for Hero Sword, Devil Trigger, Custom Pause & Stance Lock */
+        if (c.isHero || c.id == ID_DEVIL_TRIG || c.id == ID_CUSTOM_PAUSE || c.isStanceMod) {
+            strokePaint.setStrokeWidth(Math.max(1.0f, (stanceLockedHere ? 0.90f : 0.55f) * dp));
+            int innerAlpha = stanceLockedHere ? 215 : (engaged ? 150 : 68);
+            strokePaint.setColor(Color.argb(scaleAlpha(innerAlpha, alpha), cr, cg, cb));
+            canvas.drawCircle(c.cx, c.cy, c.r * 0.85f, strokePaint);
         }
 
         /* Crisp large vector icon */
@@ -1654,6 +1891,27 @@ public class TouchGamepadOverlayView extends View {
                 break;
             case ICON_MENU:
                 drawMenuIcon(canvas, s);
+                break;
+            case ICON_SWAP_GUN:
+                drawSwapWeaponIcon(canvas, s, 0);
+                break;
+            case ICON_SWAP_ANGEL:
+                drawSwapWeaponIcon(canvas, s, 1);
+                break;
+            case ICON_SWAP_DEMON:
+                drawSwapWeaponIcon(canvas, s, 2);
+                break;
+            case ICON_ANGEL_HEAVY:
+                drawAngelHeavyIcon(canvas, s);
+                break;
+            case ICON_DEMON_HEAVY:
+                drawDemonHeavyIcon(canvas, s);
+                break;
+            case ICON_STANCE_ANGEL:
+                drawStanceAngelIcon(canvas, s);
+                break;
+            case ICON_STANCE_DEMON:
+                drawStanceDemonIcon(canvas, s);
                 break;
             default:
                 break;
@@ -1919,6 +2177,146 @@ public class TouchGamepadOverlayView extends View {
         canvas.drawLine(-hw, -dy, hw, -dy, iconStroke);
         canvas.drawLine(-hw, 0f, hw, 0f, iconStroke);
         canvas.drawLine(-hw, dy, hw, dy, iconStroke);
+    }
+
+    /** Single compact pistol silhouette (used inside Swap Gun icon) */
+    private void drawSinglePistolIcon(Canvas canvas, float s) {
+        canvas.save();
+        canvas.rotate(-16f);
+        tmpPath.reset();
+        tmpPath.moveTo(-s * 0.48f, -s * 0.34f);
+        tmpPath.lineTo(s * 0.82f, -s * 0.34f);
+        tmpPath.lineTo(s * 0.82f, -s * 0.02f);
+        tmpPath.lineTo(-s * 0.04f, -s * 0.02f);
+        tmpPath.lineTo(-s * 0.22f, s * 0.62f);
+        tmpPath.lineTo(-s * 0.56f, s * 0.54f);
+        tmpPath.lineTo(-s * 0.36f, -s * 0.04f);
+        tmpPath.lineTo(-s * 0.52f, -s * 0.12f);
+        tmpPath.close();
+        canvas.drawPath(tmpPath, iconFill);
+        canvas.restore();
+    }
+
+    /**
+     * Weapon Swap icon: compact weapon silhouette framed by open cycle arrows
+     * plus a directional micro-triangle pip matching D-Pad Up / Left / Right.
+     * kind: 0 = Gun (DPAD_UP), 1 = Angel (DPAD_LEFT), 2 = Demon (DPAD_RIGHT).
+     */
+    private void drawSwapWeaponIcon(Canvas canvas, float s, int kind) {
+        float arcR = s * 0.80f;
+        iconStroke.setStrokeWidth(Math.max(1.5f, s * 0.095f));
+        tmpRect.set(-arcR, -arcR, arcR, arcR);
+        canvas.drawArc(tmpRect, -142f, 108f, false, iconStroke);
+        canvas.drawArc(tmpRect, 38f, 108f, false, iconStroke);
+
+        /* Two crisp cycle arrowheads on the open arcs */
+        drawTinyTriangle(canvas, arcR * 0.82f, -arcR * 0.54f, s * 0.13f, 128f);
+        drawTinyTriangle(canvas, -arcR * 0.82f, arcR * 0.54f, s * 0.13f, 308f);
+
+        /* Directional rim pip inside circle (matches D-Pad Up / Left / Right) */
+        float pipDist = s * 1.02f;
+        float pipSz   = s * 0.14f;
+        if (kind == 0) {
+            drawTinyTriangle(canvas, 0f, -pipDist, pipSz, 0f);
+            drawSinglePistolIcon(canvas, s * 0.56f);
+        } else if (kind == 1) {
+            drawTinyTriangle(canvas, -pipDist, 0f, pipSz, 270f);
+            drawScytheIcon(canvas, s * 0.58f);
+        } else {
+            drawTinyTriangle(canvas, pipDist, 0f, pipSz, 90f);
+            drawAxeIcon(canvas, s * 0.58f);
+        }
+    }
+
+    /** Twin-crescent Angel Heavy / Chakram Cleave (LT+B: Osiris Prop & Aquila Throw) */
+    private void drawAngelHeavyIcon(Canvas canvas, float s) {
+        for (int dir = -1; dir <= 1; dir += 2) {
+            canvas.save();
+            canvas.scale(dir, dir);
+            tmpPath.reset();
+            tmpPath.moveTo(-s * 0.64f, -s * 0.42f);
+            tmpPath.cubicTo(-s * 0.12f, -s * 0.96f, s * 0.78f, -s * 0.72f, s * 0.82f, s * 0.06f);
+            tmpPath.cubicTo(s * 0.54f, -s * 0.34f, -s * 0.02f, -s * 0.52f, -s * 0.64f, -s * 0.42f);
+            tmpPath.close();
+            canvas.drawPath(tmpPath, iconFill);
+            canvas.restore();
+        }
+        /* Luminous central diamond star */
+        tmpPath.reset();
+        tmpPath.moveTo(0f, -s * 0.30f);
+        tmpPath.lineTo(s * 0.24f, 0f);
+        tmpPath.lineTo(0f, s * 0.30f);
+        tmpPath.lineTo(-s * 0.24f, 0f);
+        tmpPath.close();
+        canvas.drawPath(tmpPath, iconFill);
+    }
+
+    /** Crushing Demon Heavy Shockwave Fist/Slam (RT+B: Eryx Uppercut/Stomp & Arbiter Tremor) */
+    private void drawDemonHeavyIcon(Canvas canvas, float s) {
+        /* Heavy armored gauntlet / war-fist silhouette */
+        tmpPath.reset();
+        tmpPath.moveTo(-s * 0.44f, -s * 0.72f);
+        tmpPath.lineTo(s * 0.44f, -s * 0.72f);
+        tmpPath.lineTo(s * 0.54f, -s * 0.16f);
+        tmpPath.lineTo(s * 0.34f, s * 0.18f);
+        tmpPath.lineTo(-s * 0.34f, s * 0.18f);
+        tmpPath.lineTo(-s * 0.54f, -s * 0.16f);
+        tmpPath.close();
+        canvas.drawPath(tmpPath, iconFill);
+
+        /* Impact shockwave crescent underneath */
+        tmpPath.reset();
+        tmpPath.moveTo(-s * 0.82f, s * 0.24f);
+        tmpPath.quadTo(0f, s * 0.88f, s * 0.82f, s * 0.24f);
+        tmpPath.quadTo(0f, s * 0.54f, -s * 0.82f, s * 0.24f);
+        tmpPath.close();
+        canvas.drawPath(tmpPath, iconFill);
+
+        /* Three impact spark rays */
+        iconStroke.setStrokeWidth(Math.max(1.8f, s * 0.11f));
+        canvas.drawLine(0f, s * 0.56f, 0f, s * 0.88f, iconStroke);
+        canvas.drawLine(-s * 0.44f, s * 0.48f, -s * 0.66f, s * 0.76f, iconStroke);
+        canvas.drawLine(s * 0.44f, s * 0.48f, s * 0.66f, s * 0.76f, iconStroke);
+    }
+
+    /** Angel Mode Halo + Diamond Crest (Pure LT trigger) */
+    private void drawStanceAngelIcon(Canvas canvas, float s) {
+        /* Luminous tilted Halo ring */
+        iconStroke.setStrokeWidth(Math.max(2.0f, s * 0.13f));
+        tmpRect.set(-s * 0.74f, -s * 0.68f, s * 0.74f, -s * 0.22f);
+        canvas.drawOval(tmpRect, iconStroke);
+
+        /* Upward Angel diamond crest */
+        tmpPath.reset();
+        tmpPath.moveTo(0f, -s * 0.08f);
+        tmpPath.lineTo(s * 0.46f, s * 0.34f);
+        tmpPath.lineTo(0f, s * 0.80f);
+        tmpPath.lineTo(-s * 0.46f, s * 0.34f);
+        tmpPath.close();
+        canvas.drawPath(tmpPath, iconFill);
+    }
+
+    /** Demon Mode Twin Horns + Core Crest (Pure RT trigger) */
+    private void drawStanceDemonIcon(Canvas canvas, float s) {
+        /* Twin curved demonic horns */
+        for (int dir = -1; dir <= 1; dir += 2) {
+            canvas.save();
+            canvas.scale(dir, 1f);
+            tmpPath.reset();
+            tmpPath.moveTo(s * 0.16f, s * 0.02f);
+            tmpPath.cubicTo(s * 0.68f, -s * 0.06f, s * 0.88f, -s * 0.46f, s * 0.52f, -s * 0.84f);
+            tmpPath.cubicTo(s * 0.62f, -s * 0.44f, s * 0.42f, -s * 0.24f, s * 0.12f, -s * 0.22f);
+            tmpPath.close();
+            canvas.drawPath(tmpPath, iconFill);
+            canvas.restore();
+        }
+        /* Inverted Demon core crest */
+        tmpPath.reset();
+        tmpPath.moveTo(-s * 0.44f, -s * 0.04f);
+        tmpPath.lineTo(s * 0.44f, -s * 0.04f);
+        tmpPath.lineTo(0f, s * 0.80f);
+        tmpPath.close();
+        canvas.drawPath(tmpPath, iconFill);
     }
 
     /* =========================================================================
@@ -2305,17 +2703,28 @@ public class TouchGamepadOverlayView extends View {
         if (c.id == ID_MODE_CHIP || c.id == ID_CUSTOM_PAUSE) {
             return;
         }
-        if ((c.modes & M_COMBAT) == 0 || c.id == ID_PAUSE || c.id == ID_MENU) {
-            /* Menu, START & BACK utility buttons: guarantee the game's XInput poll sees quick taps */
+        if ((c.modes & M_COMBAT) == 0 || c.id == ID_PAUSE || c.id == ID_MENU || c.needsMinPulse) {
+            /* Menu, START, BACK & D-Pad weapon-swap buttons: guarantee UE3's XInput poll sees quick taps */
             c.pulseHoldUntilMs = now + CHORD_MIN_PULSE_MS;
             scheduleNextChordTick(now);
             return;
         }
+        if (c.isStanceMod) {
+            /* Dedicated Angel (LT) / Demon (RT) Stance trigger: tap toggles lock, hold (>=240ms) is momentary */
+            c.stanceWasLockedOnDown = (lockedStance == c.chordStance);
+            if (lockedStance != STANCE_NONE && lockedStance != c.chordStance) {
+                lockedStance = STANCE_NONE;
+            }
+            if (activeGraceStance != STANCE_NONE && activeGraceStance != c.chordStance) {
+                clearAllChordTrails();
+            }
+            return;
+        }
 
         if (c.chordStance != STANCE_NONE) {
-            /* Cancel any lingering non-pressed chord pulse so rapid Demon Pull -> Demon Attack stays crisp */
+            /* Cancel any lingering non-pressed chord pulse so rapid Demon Attack -> Demon Heavy stays crisp */
             for (TouchCtrl other : controls) {
-                if (other != c && !other.pressed && other.chordStance != STANCE_NONE) {
+                if (other != c && !other.pressed && other.chordStance != STANCE_NONE && !other.isStanceMod) {
                     other.chordLeadUntilMs = 0L;
                     other.pulseHoldUntilMs = 0L;
                 }
@@ -2324,17 +2733,17 @@ public class TouchGamepadOverlayView extends View {
             graceUntilMs = now + effectiveGraceMs(c);
 
             if (lastSentStance == c.chordStance) {
-                /* Trigger is ALREADY held (chained combo hit) -> fire X/Y immediately at 0 ms! */
+                /* Trigger is ALREADY held (chained combo hit or locked stance) -> fire X/Y/B at 0 ms! */
                 c.chordLeadUntilMs = 0L;
                 c.pulseHoldUntilMs = now + CHORD_MIN_PULSE_MS;
             } else {
-                /* Raise LT/RT first, then assert X/Y after CHORD_LEAD_MS (~20 ms) */
+                /* Raise LT/RT first, then assert X/Y/B after CHORD_LEAD_MS (~20 ms) */
                 c.chordLeadUntilMs = now + CHORD_LEAD_MS;
                 c.pulseHoldUntilMs = c.chordLeadUntilMs + CHORD_MIN_PULSE_MS;
             }
             scheduleNextChordTick(now);
         } else if (c.resetsGrace) {
-            /* Human Sword (Y) or Twin Pistols (X): drop lingering Angel/Demon stance cleanly */
+            /* Human Sword (Y) or Twin Pistols (X): drop lingering grace (preserves explicit lockedStance!) */
             clearAllChordTrails();
         } else if (c.inheritsGrace && activeGraceStance != STANCE_NONE && now < graceUntilMs) {
             /* Keep current Angel/Demon stance alive while Heavy (B) or Dodge (RB) is held */
@@ -2354,14 +2763,38 @@ public class TouchGamepadOverlayView extends View {
             return;
         }
         onMenuTrackingRelease(c);
-        if ((c.modes & M_COMBAT) == 0 || c.id == ID_PAUSE || c.id == ID_MENU) {
-            /* Menu, START & BACK utility buttons: the press was stretched to a minimum pulse.
+        if ((c.modes & M_COMBAT) == 0 || c.id == ID_PAUSE || c.id == ID_MENU || c.needsMinPulse) {
+            /* Menu, START, BACK & D-Pad weapon-swap buttons: the press was stretched to a minimum pulse.
              * If the finger lifted before it ended, a release tick MUST be scheduled here,
              * otherwise nothing pushes the "button up" state and the game sees it held. */
             if (c.pulseHoldUntilMs <= now) {
                 c.pulseHoldUntilMs = 0L;
             }
             scheduleNextChordTick(now);
+            return;
+        }
+        if (c.isStanceMod) {
+            long heldMs = now - c.pressedAtMs;
+            if (heldMs < STANCE_HOLD_THRESHOLD_MS) {
+                if (c.stanceWasLockedOnDown) {
+                    lockedStance = STANCE_NONE;
+                    if (activeGraceStance == c.chordStance) {
+                        activeGraceStance = STANCE_NONE;
+                        graceUntilMs = 0L;
+                    }
+                } else {
+                    lockedStance = c.chordStance;
+                }
+            } else {
+                if (lockedStance == c.chordStance) {
+                    lockedStance = STANCE_NONE;
+                }
+                if (activeGraceStance == c.chordStance) {
+                    graceUntilMs = Math.max(graceUntilMs, now + CHORD_RELEASE_TRAIL_MS);
+                    scheduleNextChordTick(now);
+                }
+            }
+            c.stanceWasLockedOnDown = false;
             return;
         }
         if (c.chordStance != STANCE_NONE) {
@@ -2371,10 +2804,11 @@ public class TouchGamepadOverlayView extends View {
                 graceUntilMs = Math.max(graceUntilMs, minEnd);
             }
             scheduleNextChordTick(now);
-        } else if (c.inheritsGrace && activeGraceStance != STANCE_NONE
-                && now >= graceUntilMs && !isAnyStanceButtonHeld(activeGraceStance)) {
-            activeGraceStance = STANCE_NONE;
-            graceUntilMs = 0L;
+        } else if (c.inheritsGrace && activeGraceStance != STANCE_NONE) {
+            /* Keep RT/LT held for CHORD_RELEASE_TRAIL_MS after releasing Heavy (B) / Dodge (RB)
+             * so charged Demon/Angel Heavy releases never drop RT/LT on the same tick. */
+            graceUntilMs = Math.max(graceUntilMs, now + CHORD_RELEASE_TRAIL_MS);
+            scheduleNextChordTick(now);
         }
     }
 
@@ -2386,7 +2820,7 @@ public class TouchGamepadOverlayView extends View {
         activeGraceStance = STANCE_NONE;
         graceUntilMs = 0L;
         for (TouchCtrl o : controls) {
-            if (!o.pressed) {
+            if (!o.pressed && o.chordStance != STANCE_NONE) {
                 o.chordLeadUntilMs = 0L;
                 o.pulseHoldUntilMs = 0L;
             }
@@ -2454,7 +2888,7 @@ public class TouchGamepadOverlayView extends View {
     }
 
     private int computeEffectiveStance(long now) {
-        /* Most recently pressed active chord button always wins */
+        /* 1. Most recently pressed active stance trigger or 1-tap chord button always wins */
         int bestStance = STANCE_NONE;
         long bestTime = -1L;
         for (TouchCtrl c : controls) {
@@ -2468,11 +2902,12 @@ public class TouchGamepadOverlayView extends View {
         if (bestStance != STANCE_NONE) {
             return bestStance;
         }
-        /* Brief combo flow / trail window */
+        /* 2. Brief combo flow / release-trail window from 1-tap chords */
         if (activeGraceStance != STANCE_NONE && (now < graceUntilMs || isAnyStanceButtonHeld(activeGraceStance))) {
             return activeGraceStance;
         }
-        return STANCE_NONE;
+        /* 3. Explicit player-toggled Stance Lock (Angel LT / Demon RT) */
+        return lockedStance;
     }
 
     /**
@@ -2492,7 +2927,7 @@ public class TouchGamepadOverlayView extends View {
 
         /* 1. Check curved stance wing paddles first via exact polar annulus coordinates */
         for (TouchCtrl c : controls) {
-            if (!c.isArcWing || !c.effVisible || !inMode(c)) continue;
+            if (!c.isArcWing || !c.effVisible || !inMode(c) || !isControlStageAllowed(c)) continue;
             float dx = x - c.arcOriginX;
             float dy = y - c.arcOriginY;
             float dist = (float) Math.hypot(dx, dy);
@@ -2509,7 +2944,7 @@ public class TouchGamepadOverlayView extends View {
         TouchCtrl best = null;
         float bestDistSq = Float.MAX_VALUE;
         for (TouchCtrl c : controls) {
-            if (c.isArcWing || !c.effVisible || !inMode(c) || c.id == ID_MODE_CHIP) continue;
+            if (c.isArcWing || !c.effVisible || !inMode(c) || !isControlStageAllowed(c) || c.id == ID_MODE_CHIP) continue;
             float dx = x - c.cx;
             float dy = y - c.cy;
             float hr = c.r * 1.15f;

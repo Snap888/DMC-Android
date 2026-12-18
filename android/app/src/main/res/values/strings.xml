@@ -16,6 +16,12 @@
     <string name="btn_remove_driver">Remove</string>
     <string name="status_importing_driver">Extracting and validating custom driver .zip…</string>
     <string name="section_options">Controls &amp; Options</string>
+    <string name="section_save_data">Save Data</string>
+    <string name="btn_export_saves">Export Saves (.zip)</string>
+    <string name="btn_import_saves">Import Saves</string>
+    <string name="status_exporting_saves">Exporting save data to .zip…</string>
+    <string name="status_importing_saves">Importing save data…</string>
+    <string name="status_saves_loading">Checking save data…</string>
     <string name="section_device">Device</string>
     <string name="gamepad_touch">🎮 No controller detected — native 1-tap touch combat HUD will be used.</string>
     <string name="gamepad_physical">🎮 Physical controller connected — touch gamepad hidden in game.</string>
@@ -43,6 +49,8 @@
     <string name="camera_sens_value">%1$d.%2$dx</string>
     <string name="camera_sens_hint">Right-side swipe speed for turning the camera (0.3x to 3.0x, default 1.0x)</string>
     <string name="chk_toggle_stances">1-Tap Angel/Demon Combo Flow</string>
+    <string name="chk_hide_unacquired">Hide Unacquired Weapon Buttons</string>
+    <string name="chk_hide_unacquired_hint">Automatically hides stance, Devil Trigger &amp; weapon-swap buttons not yet unlocked for the current stage.</string>
     <string name="viewport_fmt">Game surface (landscape): %1$d × %2$d</string>
     <string name="btn_loading_stage_fmt">LOADING %1$d%%</string>
     <string name="dlc_vergil">Vergil\'s Downfall</string>
@@ -78,6 +86,9 @@
 
     <string name="pause_opt_combo_title">1-Tap Angel/Demon Combo Flow</string>
     <string name="pause_opt_combo_sub">Auto-chain Heavy, Evade &amp; Boost after stance attacks</string>
+    <string name="pause_opt_hide_unacquired_title">Hide Unacquired Weapon Buttons</string>
+    <string name="pause_opt_hide_unacquired_sub">Hide buttons for weapons not yet unlocked in this stage</string>
+    <string name="pause_opt_detected_stage_fmt">Stage: %1$s</string>
     <string name="pause_opt_hud_mode">HUD Mode Override</string>
     <string name="pause_mode_auto">Auto</string>
     <string name="pause_mode_combat">Combat</string>

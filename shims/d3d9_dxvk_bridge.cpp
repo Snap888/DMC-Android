@@ -30,6 +30,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #ifdef __ANDROID__
+#define VK_NO_PROTOTYPES 1
+#include <vulkan/vulkan.h>
 #include <adrenotools/driver.h>
 #include <android/native_window.h>
 #endif
@@ -493,6 +495,81 @@ static bool ensure_backend_loaded() {
             dmc_hle_log("D3D9", "WARN: adrenotools handle for %s missing vkGetInstanceProcAddr", label);
             return false;
         }
+
+        /* libadrenotools explicitly warns that adrenotools_open_libvulkan() can return
+         * a valid handle even when the custom/Turnip ICD fails to initialize or exposes
+         * 0 GPUs on an unsupported Adreno revision (e.g. certain Adreno 830 / 735 / 610
+         * kernels or broken custom .zip drivers). Probe vkCreateInstance +
+         * vkEnumeratePhysicalDevices before handing the driver to DXVK so we can safely
+         * fall back instead of crashing inside DXVK startup. Never dlclose(vk_handle)
+         * on failure to avoid Android Bionic/Mesa TLS destructor crashes. */
+        auto vk_gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(pfn_gipa);
+        auto pfn_create_inst = reinterpret_cast<PFN_vkCreateInstance>(
+            vk_gipa(VK_NULL_HANDLE, "vkCreateInstance"));
+        if (!pfn_create_inst) {
+            dmc_hle_log("D3D9", "WARN: %s missing vkCreateInstance — falling back", label);
+            return false;
+        }
+        VkApplicationInfo app_info{};
+        app_info.sType              = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+        app_info.pApplicationName   = "DmCRecompProbe";
+        app_info.applicationVersion = 1;
+        app_info.pEngineName        = "DmCRecomp";
+        app_info.engineVersion      = 1;
+        app_info.apiVersion         = VK_API_VERSION_1_0;
+
+        VkInstanceCreateInfo inst_ci{};
+        inst_ci.sType            = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+        inst_ci.pApplicationInfo = &app_info;
+
+        VkInstance probe_inst = VK_NULL_HANDLE;
+        VkResult vrc = pfn_create_inst(&inst_ci, nullptr, &probe_inst);
+        if (vrc != VK_SUCCESS || probe_inst == VK_NULL_HANDLE) {
+            dmc_hle_log("D3D9", "WARN: %s Vulkan probe vkCreateInstance failed (VkResult=%d) — falling back",
+                        label, static_cast<int>(vrc));
+            return false;
+        }
+
+        auto pfn_enum_devs = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(
+            vk_gipa(probe_inst, "vkEnumeratePhysicalDevices"));
+        auto pfn_get_props = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(
+            vk_gipa(probe_inst, "vkGetPhysicalDeviceProperties"));
+        auto pfn_destroy_inst = reinterpret_cast<PFN_vkDestroyInstance>(
+            vk_gipa(probe_inst, "vkDestroyInstance"));
+
+        uint32_t dev_count = 0;
+        if (!pfn_enum_devs) {
+            dmc_hle_log("D3D9", "WARN: %s Vulkan probe missing vkEnumeratePhysicalDevices — falling back", label);
+            if (pfn_destroy_inst) pfn_destroy_inst(probe_inst, nullptr);
+            return false;
+        }
+        vrc = pfn_enum_devs(probe_inst, &dev_count, nullptr);
+        if ((vrc != VK_SUCCESS && vrc != VK_INCOMPLETE) || dev_count == 0) {
+            dmc_hle_log("D3D9", "WARN: %s Vulkan probe enumerated 0 usable GPUs (VkResult=%d, count=%u) — falling back",
+                        label, static_cast<int>(vrc), dev_count);
+            if (pfn_destroy_inst) pfn_destroy_inst(probe_inst, nullptr);
+            return false;
+        }
+
+        VkPhysicalDevice devs[4] = {};
+        uint32_t fetch = (dev_count < 4u) ? dev_count : 4u;
+        vrc = pfn_enum_devs(probe_inst, &fetch, devs);
+        if ((vrc == VK_SUCCESS || vrc == VK_INCOMPLETE) && fetch > 0 && pfn_get_props) {
+            VkPhysicalDeviceProperties props{};
+            pfn_get_props(devs[0], &props);
+            dmc_hle_log("D3D9",
+                        "%s Vulkan probe OK: %u device(s), GPU='%s' (vendor=0x%04X device=0x%04X api=%u.%u.%u)",
+                        label, dev_count, props.deviceName, props.vendorID, props.deviceID,
+                        VK_API_VERSION_MAJOR(props.apiVersion),
+                        VK_API_VERSION_MINOR(props.apiVersion),
+                        VK_API_VERSION_PATCH(props.apiVersion));
+        } else {
+            dmc_hle_log("D3D9", "%s Vulkan probe OK: %u device(s)", label, dev_count);
+        }
+        if (pfn_destroy_inst) {
+            pfn_destroy_inst(probe_inst, nullptr);
+        }
+
         g_d3d.vk_so = vk_handle;
         char hexbuf[32];
         snprintf(hexbuf, sizeof(hexbuf), "%llx",
@@ -532,6 +609,12 @@ static bool ensure_backend_loaded() {
                                               g_d3d.vk_custom_name, "Custom");
                 if (!loaded) {
                     dmc_hle_log("D3D9", "WARN: Custom driver failed; falling back to bundled Turnip / System Vulkan");
+                    if (g_d3d.cache_dir[0]) {
+                        char fallback_cache[1200];
+                        snprintf(fallback_cache, sizeof(fallback_cache), "%s/mesa_shader_cache", g_d3d.cache_dir);
+                        mkdir(fallback_cache, 0700);
+                        setenv("MESA_SHADER_CACHE_DIR", fallback_cache, 1);
+                    }
                 }
             }
 

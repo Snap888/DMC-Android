@@ -41,6 +41,12 @@
 extern "C" {
 #endif
 
+#if defined(__GNUC__) || defined(__clang__)
+#define HF_ALWAYS_INLINE static inline __attribute__((always_inline))
+#else
+#define HF_ALWAYS_INLINE static inline
+#endif
+
 typedef float    hf_v4f32 __attribute__((vector_size(16)));
 typedef uint32_t hf_v4u32 __attribute__((vector_size(16)));
 typedef int32_t  hf_v4i32 __attribute__((vector_size(16)));
@@ -80,16 +86,16 @@ typedef struct {
     HFXMM xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7;
 } HotRegs;
 
-static inline HFXMM hfxmm_from_xmm(const XMM * restrict src) {
+HF_ALWAYS_INLINE HFXMM hfxmm_from_xmm(const XMM * restrict src) {
     HFXMM x;
     memcpy(&x.v4f, src, 16);
     return x;
 }
-static inline void hfxmm_to_xmm(XMM * restrict dst, HFXMM x) {
+HF_ALWAYS_INLINE void hfxmm_to_xmm(XMM * restrict dst, HFXMM x) {
     memcpy(dst, &x.v4f, 16);
 }
 
-static inline void hot_load_fast(HotRegs * restrict dst, const CPU * restrict src) {
+HF_ALWAYS_INLINE void hot_load_fast(HotRegs * restrict dst, const CPU * restrict src) {
     dst->eax = src->eax; dst->ecx = src->ecx; dst->edx = src->edx; dst->ebx = src->ebx;
     dst->esp = src->esp; dst->ebp = src->ebp; dst->esi = src->esi; dst->edi = src->edi;
     dst->cf  = src->cf;  dst->zf  = src->zf;  dst->sf  = src->sf;  dst->of  = src->of;
@@ -104,7 +110,7 @@ static inline void hot_load_fast(HotRegs * restrict dst, const CPU * restrict sr
     dst->xmm7 = hfxmm_from_xmm(&src->xmm[7]);
 }
 
-static inline void hot_store_fast(CPU * restrict dst, const HotRegs * restrict src) {
+HF_ALWAYS_INLINE void hot_store_fast(CPU * restrict dst, const HotRegs * restrict src) {
     dst->eax = src->eax; dst->ecx = src->ecx; dst->edx = src->edx; dst->ebx = src->ebx;
     dst->esp = src->esp; dst->ebp = src->ebp; dst->esi = src->esi; dst->edi = src->edi;
     dst->cf  = src->cf;  dst->zf  = src->zf;  dst->sf  = src->sf;  dst->of  = src->of;
@@ -120,23 +126,23 @@ static inline void hot_store_fast(CPU * restrict dst, const HotRegs * restrict s
 }
 
 /* ---- Restrict-qualified 32-bit guest memory accessors (zero alias with HotRegs/CPU) ---- */
-static inline uint8_t  hf_rd8 (const uint8_t * restrict gm, uint32_t a) { return gm[(size_t)a]; }
-static inline uint16_t hf_rd16(const uint8_t * restrict gm, uint32_t a) { uint16_t v; memcpy(&v, gm + (size_t)a, 2); return v; }
-static inline uint32_t hf_rd32(const uint8_t * restrict gm, uint32_t a) { uint32_t v; memcpy(&v, gm + (size_t)a, 4); return v; }
-static inline uint64_t hf_rd64(const uint8_t * restrict gm, uint32_t a) { uint64_t v; memcpy(&v, gm + (size_t)a, 8); return v; }
+HF_ALWAYS_INLINE uint8_t  hf_rd8 (const uint8_t * restrict gm, uint32_t a) { return gm[(size_t)a]; }
+HF_ALWAYS_INLINE uint16_t hf_rd16(const uint8_t * restrict gm, uint32_t a) { uint16_t v; memcpy(&v, gm + (size_t)a, 2); return v; }
+HF_ALWAYS_INLINE uint32_t hf_rd32(const uint8_t * restrict gm, uint32_t a) { uint32_t v; memcpy(&v, gm + (size_t)a, 4); return v; }
+HF_ALWAYS_INLINE uint64_t hf_rd64(const uint8_t * restrict gm, uint32_t a) { uint64_t v; memcpy(&v, gm + (size_t)a, 8); return v; }
 
-static inline void hf_wr8 (uint8_t * restrict gm, uint32_t a, uint8_t  v) { gm[(size_t)a] = v; }
-static inline void hf_wr16(uint8_t * restrict gm, uint32_t a, uint16_t v) { memcpy(gm + (size_t)a, &v, 2); }
-static inline void hf_wr32(uint8_t * restrict gm, uint32_t a, uint32_t v) { memcpy(gm + (size_t)a, &v, 4); }
-static inline void hf_wr64(uint8_t * restrict gm, uint32_t a, uint64_t v) { memcpy(gm + (size_t)a, &v, 8); }
+HF_ALWAYS_INLINE void hf_wr8 (uint8_t * restrict gm, uint32_t a, uint8_t  v) { gm[(size_t)a] = v; }
+HF_ALWAYS_INLINE void hf_wr16(uint8_t * restrict gm, uint32_t a, uint16_t v) { memcpy(gm + (size_t)a, &v, 2); }
+HF_ALWAYS_INLINE void hf_wr32(uint8_t * restrict gm, uint32_t a, uint32_t v) { memcpy(gm + (size_t)a, &v, 4); }
+HF_ALWAYS_INLINE void hf_wr64(uint8_t * restrict gm, uint32_t a, uint64_t v) { memcpy(gm + (size_t)a, &v, 8); }
 
-static inline float  hf_rdss(const uint8_t * restrict gm, uint32_t a) { float  f; memcpy(&f, gm + (size_t)a, 4); return f; }
-static inline double hf_rdsd(const uint8_t * restrict gm, uint32_t a) { double d; memcpy(&d, gm + (size_t)a, 8); return d; }
-static inline HFXMM  hf_rdxm(const uint8_t * restrict gm, uint32_t a) { HFXMM  x; memcpy(&x.v4f, gm + (size_t)a, 16); return x; }
+HF_ALWAYS_INLINE float  hf_rdss(const uint8_t * restrict gm, uint32_t a) { float  f; memcpy(&f, gm + (size_t)a, 4); return f; }
+HF_ALWAYS_INLINE double hf_rdsd(const uint8_t * restrict gm, uint32_t a) { double d; memcpy(&d, gm + (size_t)a, 8); return d; }
+HF_ALWAYS_INLINE HFXMM  hf_rdxm(const uint8_t * restrict gm, uint32_t a) { HFXMM  x; memcpy(&x.v4f, gm + (size_t)a, 16); return x; }
 
-static inline void hf_wrss(uint8_t * restrict gm, uint32_t a, float  v) { memcpy(gm + (size_t)a, &v, 4); }
-static inline void hf_wrsd(uint8_t * restrict gm, uint32_t a, double v) { memcpy(gm + (size_t)a, &v, 8); }
-static inline void hf_wrxm(uint8_t * restrict gm, uint32_t a, HFXMM  v) { memcpy(gm + (size_t)a, &v.v4f, 16); }
+HF_ALWAYS_INLINE void hf_wrss(uint8_t * restrict gm, uint32_t a, float  v) { memcpy(gm + (size_t)a, &v, 4); }
+HF_ALWAYS_INLINE void hf_wrsd(uint8_t * restrict gm, uint32_t a, double v) { memcpy(gm + (size_t)a, &v, 8); }
+HF_ALWAYS_INLINE void hf_wrxm(uint8_t * restrict gm, uint32_t a, HFXMM  v) { memcpy(gm + (size_t)a, &v.v4f, 16); }
 
 static inline double hf_rdf32(const uint8_t * restrict gm, uint32_t a) { float   f; memcpy(&f, gm + (size_t)a, 4); return (double)f; }
 static inline double hf_rdf64(const uint8_t * restrict gm, uint32_t a) { double  d; memcpy(&d, gm + (size_t)a, 8); return d; }
@@ -181,13 +187,13 @@ static inline void hf_wri64_trunc(uint8_t * restrict gm, uint32_t a, double v) {
 }
 
 /* ---- Stack helpers ---- */
-static inline void     hf_push32(HotRegs * restrict c, uint8_t * restrict gm, uint32_t v) { c->esp -= 4u; hf_wr32(gm, c->esp, v); }
-static inline uint32_t hf_pop32 (HotRegs * restrict c, const uint8_t * restrict gm)       { uint32_t v = hf_rd32(gm, c->esp); c->esp += 4u; return v; }
-static inline void     hf_push16(HotRegs * restrict c, uint8_t * restrict gm, uint16_t v) { c->esp -= 2u; hf_wr16(gm, c->esp, v); }
-static inline uint16_t hf_pop16 (HotRegs * restrict c, const uint8_t * restrict gm)       { uint16_t v = hf_rd16(gm, c->esp); c->esp += 2u; return v; }
+HF_ALWAYS_INLINE void     hf_push32(HotRegs * restrict c, uint8_t * restrict gm, uint32_t v) { c->esp -= 4u; hf_wr32(gm, c->esp, v); }
+HF_ALWAYS_INLINE uint32_t hf_pop32 (HotRegs * restrict c, const uint8_t * restrict gm)       { uint32_t v = hf_rd32(gm, c->esp); c->esp += 4u; return v; }
+HF_ALWAYS_INLINE void     hf_push16(HotRegs * restrict c, uint8_t * restrict gm, uint16_t v) { c->esp -= 2u; hf_wr16(gm, c->esp, v); }
+HF_ALWAYS_INLINE uint16_t hf_pop16 (HotRegs * restrict c, const uint8_t * restrict gm)       { uint16_t v = hf_rd16(gm, c->esp); c->esp += 2u; return v; }
 
 /* ---- HotRegs Flag & Integer Arithmetic Helpers (bit-exact with cpu32.h) ---- */
-static inline uint32_t hf_sub(HotRegs * restrict c, uint32_t a, uint32_t b, int sz) {
+HF_ALWAYS_INLINE uint32_t hf_sub(HotRegs * restrict c, uint32_t a, uint32_t b, int sz) {
     uint32_t m = mask_sz(sz), s = sign_sz(sz);
     a &= m; b &= m;
     uint32_t r = (a - b) & m;
@@ -199,7 +205,7 @@ static inline uint32_t hf_sub(HotRegs * restrict c, uint32_t a, uint32_t b, int 
     c->pf = parity8((uint8_t)r);
     return r;
 }
-static inline uint32_t hf_add(HotRegs * restrict c, uint32_t a, uint32_t b, int sz) {
+HF_ALWAYS_INLINE uint32_t hf_add(HotRegs * restrict c, uint32_t a, uint32_t b, int sz) {
     uint32_t m = mask_sz(sz), s = sign_sz(sz);
     a &= m; b &= m;
     uint32_t r = (a + b) & m;
@@ -211,7 +217,7 @@ static inline uint32_t hf_add(HotRegs * restrict c, uint32_t a, uint32_t b, int 
     c->pf = parity8((uint8_t)r);
     return r;
 }
-static inline uint32_t hf_logicz(HotRegs * restrict c, uint32_t r, int sz) {
+HF_ALWAYS_INLINE uint32_t hf_logicz(HotRegs * restrict c, uint32_t r, int sz) {
     uint32_t m = mask_sz(sz), s = sign_sz(sz);
     r &= m;
     c->cf = 0; c->of = 0;
@@ -220,13 +226,13 @@ static inline uint32_t hf_logicz(HotRegs * restrict c, uint32_t r, int sz) {
     c->pf = parity8((uint8_t)r);
     return r;
 }
-static inline uint32_t hf_incs(HotRegs * restrict c, uint32_t a, int sz) {
+HF_ALWAYS_INLINE uint32_t hf_incs(HotRegs * restrict c, uint32_t a, int sz) {
     uint32_t keep = c->cf, r = hf_add(c, a, 1u, sz); c->cf = keep; return r;
 }
-static inline uint32_t hf_decs(HotRegs * restrict c, uint32_t a, int sz) {
+HF_ALWAYS_INLINE uint32_t hf_decs(HotRegs * restrict c, uint32_t a, int sz) {
     uint32_t keep = c->cf, r = hf_sub(c, a, 1u, sz); c->cf = keep; return r;
 }
-static inline uint32_t hf_adc(HotRegs * restrict c, uint32_t a, uint32_t b, int sz) {
+HF_ALWAYS_INLINE uint32_t hf_adc(HotRegs * restrict c, uint32_t a, uint32_t b, int sz) {
     uint32_t m = mask_sz(sz), s = sign_sz(sz), cin = c->cf & 1u;
     a &= m; b &= m;
     uint64_t full = (uint64_t)a + b + cin;
@@ -239,7 +245,7 @@ static inline uint32_t hf_adc(HotRegs * restrict c, uint32_t a, uint32_t b, int 
     c->pf = parity8((uint8_t)r);
     return r;
 }
-static inline uint32_t hf_sbb(HotRegs * restrict c, uint32_t a, uint32_t b, int sz) {
+HF_ALWAYS_INLINE uint32_t hf_sbb(HotRegs * restrict c, uint32_t a, uint32_t b, int sz) {
     uint32_t m = mask_sz(sz), s = sign_sz(sz), bin = c->cf & 1u;
     a &= m; b &= m;
     uint64_t full = (uint64_t)a - b - bin;
@@ -252,7 +258,7 @@ static inline uint32_t hf_sbb(HotRegs * restrict c, uint32_t a, uint32_t b, int 
     c->pf = parity8((uint8_t)r);
     return r;
 }
-static inline uint32_t hf_shl(HotRegs * restrict c, uint32_t v, uint32_t cnt, int sz) {
+HF_ALWAYS_INLINE uint32_t hf_shl(HotRegs * restrict c, uint32_t v, uint32_t cnt, int sz) {
     uint32_t m = mask_sz(sz), s = sign_sz(sz); int w = sz * 8;
     v &= m; cnt &= 31u; if (!cnt) return v;
     uint32_t r = (cnt >= (uint32_t)w) ? 0u : ((v << cnt) & m);
@@ -261,7 +267,7 @@ static inline uint32_t hf_shl(HotRegs * restrict c, uint32_t v, uint32_t cnt, in
     c->zf = (r == 0); c->sf = (r & s) != 0; c->pf = parity8((uint8_t)r);
     return r;
 }
-static inline uint32_t hf_shr(HotRegs * restrict c, uint32_t v, uint32_t cnt, int sz) {
+HF_ALWAYS_INLINE uint32_t hf_shr(HotRegs * restrict c, uint32_t v, uint32_t cnt, int sz) {
     uint32_t m = mask_sz(sz), s = sign_sz(sz); int w = sz * 8;
     v &= m; cnt &= 31u; if (!cnt) return v;
     c->cf = (cnt <= (uint32_t)w) ? ((v >> (cnt - 1u)) & 1u) : 0u;
@@ -270,7 +276,7 @@ static inline uint32_t hf_shr(HotRegs * restrict c, uint32_t v, uint32_t cnt, in
     c->zf = (r == 0); c->sf = (r & s) != 0; c->pf = parity8((uint8_t)r);
     return r;
 }
-static inline uint32_t hf_sar(HotRegs * restrict c, uint32_t v, uint32_t cnt, int sz) {
+HF_ALWAYS_INLINE uint32_t hf_sar(HotRegs * restrict c, uint32_t v, uint32_t cnt, int sz) {
     uint32_t m = mask_sz(sz), s = sign_sz(sz); int w = sz * 8;
     v &= m; cnt &= 31u; if (!cnt) return v;
     uint32_t neg = (v & s) != 0; uint32_t r;
@@ -280,7 +286,7 @@ static inline uint32_t hf_sar(HotRegs * restrict c, uint32_t v, uint32_t cnt, in
     c->zf = (r == 0); c->sf = (r & s) != 0; c->pf = parity8((uint8_t)r);
     return r;
 }
-static inline uint32_t hf_rol(HotRegs * restrict c, uint32_t v, uint32_t cnt, int sz) {
+HF_ALWAYS_INLINE uint32_t hf_rol(HotRegs * restrict c, uint32_t v, uint32_t cnt, int sz) {
     uint32_t m = mask_sz(sz); int w = sz * 8;
     v &= m; cnt &= 31u; if (!cnt) return v;
     uint32_t rcnt = cnt % (uint32_t)w;
@@ -289,7 +295,7 @@ static inline uint32_t hf_rol(HotRegs * restrict c, uint32_t v, uint32_t cnt, in
     if (cnt == 1u) c->of = (((r >> (w - 1)) & 1u) ^ c->cf);
     return r;
 }
-static inline uint32_t hf_ror(HotRegs * restrict c, uint32_t v, uint32_t cnt, int sz) {
+HF_ALWAYS_INLINE uint32_t hf_ror(HotRegs * restrict c, uint32_t v, uint32_t cnt, int sz) {
     uint32_t m = mask_sz(sz); int w = sz * 8;
     v &= m; cnt &= 31u; if (!cnt) return v;
     uint32_t rcnt = cnt % (uint32_t)w;
@@ -298,50 +304,50 @@ static inline uint32_t hf_ror(HotRegs * restrict c, uint32_t v, uint32_t cnt, in
     if (cnt == 1u) c->of = (((r >> (w - 1)) & 1u) ^ ((r >> (w - 2)) & 1u));
     return r;
 }
-static inline uint32_t hf_bsf(HotRegs * restrict c, uint32_t d, uint32_t s, int sz) {
+HF_ALWAYS_INLINE uint32_t hf_bsf(HotRegs * restrict c, uint32_t d, uint32_t s, int sz) {
     s &= mask_sz(sz); c->zf = (s == 0);
     if (s == 0) return d;
     return (uint32_t)__builtin_ctz(s);
 }
-static inline uint32_t hf_bsr(HotRegs * restrict c, uint32_t d, uint32_t s, int sz) {
+HF_ALWAYS_INLINE uint32_t hf_bsr(HotRegs * restrict c, uint32_t d, uint32_t s, int sz) {
     s &= mask_sz(sz); c->zf = (s == 0);
     if (s == 0) return d;
     return (uint32_t)(31 - __builtin_clz(s));
 }
-static inline void hf_do_sahf(HotRegs * restrict c, uint8_t ah) {
+HF_ALWAYS_INLINE void hf_do_sahf(HotRegs * restrict c, uint8_t ah) {
     c->cf = ah & 1u; c->pf = (ah >> 2) & 1u; c->af = (ah >> 4) & 1u;
     c->zf = (ah >> 6) & 1u; c->sf = (ah >> 7) & 1u;
 }
-static inline void hf_sse_compare(HotRegs * restrict c, double a, double b) {
+HF_ALWAYS_INLINE void hf_sse_compare(HotRegs * restrict c, double a, double b) {
     c->of = 0; c->sf = 0; c->af = 0;
     if (a != a || b != b) { c->zf = 1; c->pf = 1; c->cf = 1; }
     else                  { c->zf = (a == b); c->pf = 0; c->cf = (a < b); }
 }
-static inline void hf_fcompare_eflags(HotRegs * restrict c, double a, double b) {
+HF_ALWAYS_INLINE void hf_fcompare_eflags(HotRegs * restrict c, double a, double b) {
     c->of = c->sf = c->af = 0u;
     if      (a > b)  { c->zf = 0; c->pf = 0; c->cf = 0; }
     else if (a < b)  { c->zf = 0; c->pf = 0; c->cf = 1; }
     else if (a == b) { c->zf = 1; c->pf = 0; c->cf = 0; }
     else             { c->zf = 1; c->pf = 1; c->cf = 1; }
 }
-static inline HFXMM hf_load_ss(float v) {
+HF_ALWAYS_INLINE HFXMM hf_load_ss(float v) {
     HFXMM d;
     d.v4f = (hf_v4f32){ v, 0.0f, 0.0f, 0.0f };
     return d;
 }
-static inline HFXMM hf_load_sd(double v) {
+HF_ALWAYS_INLINE HFXMM hf_load_sd(double v) {
     HFXMM d;
     d.v2f = (hf_v2f64){ v, 0.0 };
     return d;
 }
-static inline HFXMM hf_load_u64(uint64_t v) {
+HF_ALWAYS_INLINE HFXMM hf_load_u64(uint64_t v) {
     HFXMM d;
     d.v2u = (hf_v2u64){ v, 0ULL };
     return d;
 }
-static inline void hf_sse_load_ss(HFXMM * restrict d, float v)    { *d = hf_load_ss(v); }
-static inline void hf_sse_load_sd(HFXMM * restrict d, double v)   { *d = hf_load_sd(v); }
-static inline void hf_sse_load_u64(HFXMM * restrict d, uint64_t v){ *d = hf_load_u64(v); }
+HF_ALWAYS_INLINE void hf_sse_load_ss(HFXMM * restrict d, float v)    { *d = hf_load_ss(v); }
+HF_ALWAYS_INLINE void hf_sse_load_sd(HFXMM * restrict d, double v)   { *d = hf_load_sd(v); }
+HF_ALWAYS_INLINE void hf_sse_load_u64(HFXMM * restrict d, uint64_t v){ *d = hf_load_u64(v); }
 
 /* ---- Native 128-bit Vector SSE1/SSE2 Helpers (NaN-exact on AArch64 NEON & x86_64) ---- */
 static inline HFXMM hf_v4f_add(HFXMM d, HFXMM s) { HFXMM r; r.v4f = d.v4f + s.v4f; return r; }
@@ -651,7 +657,7 @@ static inline uint32_t hf_movmskps(HFXMM s) {
 }
 
 /* ---- Inline Hot Stateless CRT Helpers (avoid cross-TU dispatch + HotRegs spill) ---- */
-static inline void hf_crt_memset(HotRegs * restrict c, uint8_t * restrict gm) {
+HF_ALWAYS_INLINE void hf_crt_memset(HotRegs * restrict c, uint8_t * restrict gm) {
     uint32_t d = hf_rd32(gm, c->esp + 4u);
     uint32_t v = hf_rd32(gm, c->esp + 8u);
     uint32_t n = hf_rd32(gm, c->esp + 12u);
@@ -659,7 +665,7 @@ static inline void hf_crt_memset(HotRegs * restrict c, uint8_t * restrict gm) {
     c->eax = d;
     c->esp += 4u;
 }
-static inline void hf_crt_memcpy(HotRegs * restrict c, uint8_t * restrict gm) {
+HF_ALWAYS_INLINE void hf_crt_memcpy(HotRegs * restrict c, uint8_t * restrict gm) {
     uint32_t d = hf_rd32(gm, c->esp + 4u);
     uint32_t s = hf_rd32(gm, c->esp + 8u);
     uint32_t n = hf_rd32(gm, c->esp + 12u);
@@ -667,7 +673,7 @@ static inline void hf_crt_memcpy(HotRegs * restrict c, uint8_t * restrict gm) {
     c->eax = d;
     c->esp += 4u;
 }
-static inline void hf_crt_sec_check_cookie(HotRegs * restrict c, CPU * restrict _c_orig, uint8_t * const restrict gm) {
+HF_ALWAYS_INLINE void hf_crt_sec_check_cookie(HotRegs * restrict c, CPU * restrict _c_orig, uint8_t * const restrict gm) {
     hf_sub(c, c->ecx, hf_rd32(gm, GVA(0x02A53980)), 4);
     if (__builtin_expect(!c->zf, 0)) {
         hot_store_fast(_c_orig, c);
@@ -677,69 +683,69 @@ static inline void hf_crt_sec_check_cookie(HotRegs * restrict c, CPU * restrict 
     }
     c->esp += 4u;
 }
-static inline void hf_crt_alloca16(HotRegs * restrict c, uint8_t * restrict gm) {
+HF_ALWAYS_INLINE void hf_crt_alloca16(HotRegs * restrict c, uint8_t * restrict gm) {
     uint32_t ret = hf_rd32(gm, c->esp);
     uint32_t target = (c->esp + 4u - c->eax) & ~15u;
     hf_wr32(gm, target - 4u, ret);
     c->esp = target;
     c->eax = ret;
 }
-static inline void hf_crt_chkstk(HotRegs * restrict c, uint8_t * restrict gm) {
+HF_ALWAYS_INLINE void hf_crt_chkstk(HotRegs * restrict c, uint8_t * restrict gm) {
     uint32_t ret = hf_rd32(gm, c->esp);
     uint32_t target = c->esp + 4u - c->eax;
     hf_wr32(gm, target - 4u, ret);
     c->esp = target;
     c->eax = ret;
 }
-static inline void hf_crt_CIpow(HotRegs * restrict c, CPU * restrict _c_orig) {
+HF_ALWAYS_INLINE void hf_crt_CIpow(HotRegs * restrict c, CPU * restrict _c_orig) {
     double e = fpop(_c_orig);
     double *b = fst(_c_orig, 0);
     *b = pow(*b, e);
     c->esp += 4u;
 }
-static inline void hf_crt_CIsqrt(HotRegs * restrict c, CPU * restrict _c_orig) {
+HF_ALWAYS_INLINE void hf_crt_CIsqrt(HotRegs * restrict c, CPU * restrict _c_orig) {
     double *s = fst(_c_orig, 0);
     *s = sqrt(*s);
     c->esp += 4u;
 }
-static inline void hf_crt_CIsin(HotRegs * restrict c, CPU * restrict _c_orig) {
+HF_ALWAYS_INLINE void hf_crt_CIsin(HotRegs * restrict c, CPU * restrict _c_orig) {
     double *s = fst(_c_orig, 0);
     *s = sin(*s);
     c->esp += 4u;
 }
-static inline void hf_crt_CIcos(HotRegs * restrict c, CPU * restrict _c_orig) {
+HF_ALWAYS_INLINE void hf_crt_CIcos(HotRegs * restrict c, CPU * restrict _c_orig) {
     double *s = fst(_c_orig, 0);
     *s = cos(*s);
     c->esp += 4u;
 }
-static inline void hf_crt_CIacos(HotRegs * restrict c, CPU * restrict _c_orig) {
+HF_ALWAYS_INLINE void hf_crt_CIacos(HotRegs * restrict c, CPU * restrict _c_orig) {
     double *s = fst(_c_orig, 0);
     *s = acos(*s);
     c->esp += 4u;
 }
-static inline void hf_crt_CIasin(HotRegs * restrict c, CPU * restrict _c_orig) {
+HF_ALWAYS_INLINE void hf_crt_CIasin(HotRegs * restrict c, CPU * restrict _c_orig) {
     double *s = fst(_c_orig, 0);
     *s = asin(*s);
     c->esp += 4u;
 }
-static inline void hf_crt_CIatan(HotRegs * restrict c, CPU * restrict _c_orig) {
+HF_ALWAYS_INLINE void hf_crt_CIatan(HotRegs * restrict c, CPU * restrict _c_orig) {
     double *s = fst(_c_orig, 0);
     *s = atan(*s);
     c->esp += 4u;
 }
-static inline void hf_crt_CIfmod(HotRegs * restrict c, CPU * restrict _c_orig) {
+HF_ALWAYS_INLINE void hf_crt_CIfmod(HotRegs * restrict c, CPU * restrict _c_orig) {
     double y = fpop(_c_orig);
     double *x = fst(_c_orig, 0);
     *x = fmod(*x, y);
     c->esp += 4u;
 }
-static inline void hf_crt_floor(HotRegs * restrict c, CPU * restrict _c_orig, const uint8_t * restrict gm) {
+HF_ALWAYS_INLINE void hf_crt_floor(HotRegs * restrict c, CPU * restrict _c_orig, const uint8_t * restrict gm) {
     double x = hf_rdsd(gm, c->esp + 4u);
     fpush(_c_orig, floor(x));
     c->eax = 0u;
     c->esp += 4u;
 }
-static inline void hf_crt_ceil(HotRegs * restrict c, CPU * restrict _c_orig, const uint8_t * restrict gm) {
+HF_ALWAYS_INLINE void hf_crt_ceil(HotRegs * restrict c, CPU * restrict _c_orig, const uint8_t * restrict gm) {
     double x = hf_rdsd(gm, c->esp + 4u);
     fpush(_c_orig, ceil(x));
     c->eax = 0u;

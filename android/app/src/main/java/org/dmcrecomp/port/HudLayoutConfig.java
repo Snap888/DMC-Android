@@ -83,12 +83,13 @@ public final class HudLayoutConfig {
         }
     }
 
-    public float   globalScale     = 1.0f;  /* 0.60f..1.60f */
-    public float   globalOpacity   = 1.0f;  /* 0.15f..1.00f */
-    public boolean snapToGrid      = false;
-    public boolean showFps         = true;
-    public int     touchVisibility = VIS_AUTO;
-    public int     hudModeOverride = MODE_OVERRIDE_AUTO;
+    public float   globalScale           = 1.0f;  /* 0.60f..1.60f */
+    public float   globalOpacity         = 1.0f;  /* 0.15f..1.00f */
+    public boolean snapToGrid            = false;
+    public boolean showFps               = true;
+    public boolean hideUnacquiredWeapons = false;
+    public int     touchVisibility       = VIS_AUTO;
+    public int     hudModeOverride       = MODE_OVERRIDE_AUTO;
 
     private final Map<String, ControlOverride> overrides = new LinkedHashMap<>();
 
@@ -156,6 +157,7 @@ public final class HudLayoutConfig {
             }
             cfg.snapToGrid = root.optBoolean("snapToGrid", false);
             cfg.showFps = root.optBoolean("showFps", true);
+            cfg.hideUnacquiredWeapons = root.optBoolean("hideUnacquiredWeapons", false);
             cfg.touchVisibility = sanitizeVisibility(root.optInt("touchVisibility", VIS_AUTO));
             cfg.hudModeOverride = sanitizeModeOverride(root.optInt("hudModeOverride", MODE_OVERRIDE_AUTO));
 
@@ -211,6 +213,7 @@ public final class HudLayoutConfig {
             root.put("globalOpacity", (double) globalOpacity);
             root.put("snapToGrid", snapToGrid);
             root.put("showFps", showFps);
+            root.put("hideUnacquiredWeapons", hideUnacquiredWeapons);
             root.put("touchVisibility", touchVisibility);
             root.put("hudModeOverride", hudModeOverride);
 
@@ -259,6 +262,7 @@ public final class HudLayoutConfig {
         c.globalOpacity = clampOpacity(this.globalOpacity);
         c.snapToGrid = this.snapToGrid;
         c.showFps = this.showFps;
+        c.hideUnacquiredWeapons = this.hideUnacquiredWeapons;
         c.touchVisibility = sanitizeVisibility(this.touchVisibility);
         c.hudModeOverride = sanitizeModeOverride(this.hudModeOverride);
         for (Map.Entry<String, ControlOverride> entry : this.overrides.entrySet()) {

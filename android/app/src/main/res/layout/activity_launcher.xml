@@ -314,6 +314,24 @@
                             android:text="@string/chk_toggle_stances"
                             android:textColor="@color/text_primary"
                             android:textSize="12sp" />
+                        <CheckBox
+                            android:id="@+id/chkHideUnacquired"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:checked="false"
+                            android:minHeight="40dp"
+                            android:text="@string/chk_hide_unacquired"
+                            android:textColor="@color/text_primary"
+                            android:textSize="12sp" />
+                        <TextView
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginStart="32dp"
+                            android:layout_marginTop="-4dp"
+                            android:layout_marginBottom="4dp"
+                            android:text="@string/chk_hide_unacquired_hint"
+                            android:textColor="@color/text_secondary"
+                            android:textSize="10.5sp" />
                         <LinearLayout
                             android:layout_width="match_parent"
                             android:layout_height="40dp"
@@ -399,6 +417,51 @@
                                 style="@style/LauncherDlcBadge"
                                 android:text="@string/dlc_gold" />
                         </LinearLayout>
+                    </LinearLayout>
+                    <!-- ===================== SAVE DATA ===================== -->
+                    <LinearLayout
+                        style="@style/LauncherSection">
+                        <TextView
+                            style="@style/LauncherSectionTitle"
+                            android:text="@string/section_save_data" />
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:orientation="horizontal">
+                            <Button
+                                android:id="@+id/btnExportSaves"
+                                android:layout_width="0dp"
+                                android:layout_height="38dp"
+                                android:layout_weight="1"
+                                android:background="@drawable/bg_button_secondary"
+                                android:enabled="false"
+                                android:text="@string/btn_export_saves"
+                                android:textAllCaps="false"
+                                android:textColor="@color/text_primary"
+                                android:textSize="12sp"
+                                android:textStyle="bold" />
+                            <Button
+                                android:id="@+id/btnImportSaves"
+                                android:layout_width="0dp"
+                                android:layout_height="38dp"
+                                android:layout_marginStart="6dp"
+                                android:layout_weight="1"
+                                android:background="@drawable/bg_button_secondary"
+                                android:text="@string/btn_import_saves"
+                                android:textAllCaps="false"
+                                android:textColor="@color/text_primary"
+                                android:textSize="12sp"
+                                android:textStyle="bold" />
+                        </LinearLayout>
+                        <TextView
+                            android:id="@+id/txtSaveStatus"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="5dp"
+                            android:lineSpacingExtra="2dp"
+                            android:text="@string/status_saves_loading"
+                            android:textColor="@color/text_secondary"
+                            android:textSize="11sp" />
                     </LinearLayout>
                     <!-- ===================== DEVICE ===================== -->
                     <LinearLayout

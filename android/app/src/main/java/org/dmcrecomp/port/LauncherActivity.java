@@ -78,6 +78,8 @@ public class LauncherActivity extends Activity
     private static final int REQ_STORAGE_PERM     = 2002;
     private static final int REQ_MANAGE_ALL_FILES = 2003;
     private static final int REQ_PICK_DRIVER_ZIP  = 2004;
+    private static final int REQ_EXPORT_SAVES     = 2005;
+    private static final int REQ_IMPORT_SAVES     = 2006;
 
     /* Spinner order (low -> high resolution), preserving canonical preset IDs
      * (0=720p, 1=900p, 2=1080p, 3=540p) for SharedPreferences and JNI/C parity. */
@@ -152,9 +154,13 @@ public class LauncherActivity extends Activity
     private Button btnAddDriver;
     private Button btnRemoveDriver;
     private TextView txtDriverStatus;
+    private Button btnExportSaves;
+    private Button btnImportSaves;
+    private TextView txtSaveStatus;
     private TextView chipVulkan;
     private CheckBox chkSkipMovies;
     private CheckBox chkToggleStances;
+    private CheckBox chkHideUnacquired;
     private SeekBar seekCameraSens;
     private TextView txtCameraSensValue;
     private TextView[] dlcBadges;
@@ -174,6 +180,8 @@ public class LauncherActivity extends Activity
     private List<VulkanDriverManager.DriverEntry> driverEntries = new ArrayList<>();
     private String selectedDriverId = VulkanDriverManager.ID_BUNDLED_TURNIP;
     private boolean driverImportBusy = false;
+    private boolean saveTransferBusy = false;
+    private boolean hasExportableSaves = false;
     private boolean suppressDriverSpinnerEvent = false;
     private boolean savedPerfBoostPref = false;
     private boolean suppressGraphicsUiEvents = false;
@@ -219,6 +227,8 @@ public class LauncherActivity extends Activity
         updateGamepadStatusLabel();
         if (gameplayActive && (pauseMenuController == null || !pauseMenuController.isOpen())) {
             startFpsOverlay();
+        } else if (!gameplayActive && !saveTransferBusy) {
+            refreshSaveStatusAsync(null, false);
         }
     }
 
@@ -334,6 +344,9 @@ public class LauncherActivity extends Activity
         btnAddDriver        = findViewById(R.id.btnAddDriver);
         btnRemoveDriver     = findViewById(R.id.btnRemoveDriver);
         txtDriverStatus     = findViewById(R.id.txtDriverStatus);
+        btnExportSaves      = findViewById(R.id.btnExportSaves);
+        btnImportSaves      = findViewById(R.id.btnImportSaves);
+        txtSaveStatus       = findViewById(R.id.txtSaveStatus);
         chipVulkan          = findViewById(R.id.chipVulkan);
         chkSkipMovies       = findViewById(R.id.chkSkipMovies);
         chkToggleStances    = findViewById(R.id.chkToggleStances);
@@ -341,6 +354,18 @@ public class LauncherActivity extends Activity
             if (suppressControlsUiEvents || suppressGraphicsUiEvents) return;
             touchGamepadOverlay.setAngelDemonToggleMode(isChecked);
             savePreferences();
+        });
+        chkHideUnacquired   = findViewById(R.id.chkHideUnacquired);
+        chkHideUnacquired.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            if (suppressControlsUiEvents || suppressGraphicsUiEvents) return;
+            if (hudLayoutConfig != null) {
+                hudLayoutConfig.hideUnacquiredWeapons = isChecked;
+                hudLayoutConfig.save(this);
+            }
+            touchGamepadOverlay.setHideUnacquiredWeapons(isChecked);
+            if (pauseMenuController != null && hudLayoutConfig != null) {
+                pauseMenuController.setHudLayoutConfig(hudLayoutConfig);
+            }
         });
         seekCameraSens      = findViewById(R.id.seekCameraSens);
         txtCameraSensValue  = findViewById(R.id.txtCameraSensValue);
@@ -445,13 +470,25 @@ public class LauncherActivity extends Activity
         btnSelectGameDir.setOnClickListener(v -> openGameDirPicker());
         btnAddDriver.setOnClickListener(v -> openDriverZipPicker());
         btnRemoveDriver.setOnClickListener(v -> removeSelectedCustomDriver());
+        if (btnExportSaves != null) {
+            btnExportSaves.setOnClickListener(v -> openSaveExportPicker());
+        }
+        if (btnImportSaves != null) {
+            btnImportSaves.setOnClickListener(v -> openSaveImportPicker());
+        }
         btnStart.setOnClickListener(v -> startEngineLaunch());
 
         initCustomPauseAndHudConfig();
+        refreshSaveStatusAsync(null, false);
     }
 
     private void initCustomPauseAndHudConfig() {
         hudLayoutConfig = HudLayoutConfig.load(this);
+        suppressControlsUiEvents = true;
+        if (chkHideUnacquired != null) {
+            chkHideUnacquired.setChecked(hudLayoutConfig.hideUnacquiredWeapons);
+        }
+        suppressControlsUiEvents = false;
         touchGamepadOverlay.setHudLayoutConfig(hudLayoutConfig);
         touchGamepadOverlay.setManualModeOverride(hudLayoutConfig.hudModeOverride);
 
@@ -543,6 +580,11 @@ public class LauncherActivity extends Activity
                     public void onHudConfigChanged(HudLayoutConfig config) {
                         if (config != null) {
                             hudLayoutConfig = config;
+                            suppressControlsUiEvents = true;
+                            if (chkHideUnacquired != null) {
+                                chkHideUnacquired.setChecked(config.hideUnacquiredWeapons);
+                            }
+                            suppressControlsUiEvents = false;
                         }
                         updateTouchOverlayVisibility();
                         if (gameplayActive && pauseMenuController != null && !pauseMenuController.isInEditMode()) {
@@ -727,7 +769,7 @@ public class LauncherActivity extends Activity
         if (chkPerfBoost == null) return;
         int preset = selectedGraphicsPreset();
         boolean isUltra = (preset == ConfigGenerator.PRESET_ULTRA_PERFORMANCE_540P);
-        boolean busy = launchBusy || driverImportBusy;
+        boolean busy = launchBusy || driverImportBusy || saveTransferBusy;
         boolean prevSuppress = suppressGraphicsUiEvents;
         suppressGraphicsUiEvents = true;
         chkPerfBoost.setChecked(isUltra || savedPerfBoostPref);
@@ -856,13 +898,125 @@ public class LauncherActivity extends Activity
     }
 
     private void openDriverZipPicker() {
-        if (launchBusy || driverImportBusy) return;
+        if (launchBusy || driverImportBusy || saveTransferBusy) return;
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
         intent.setType("*/*");
         intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
         intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
         startActivityForResult(intent, REQ_PICK_DRIVER_ZIP);
+    }
+
+    private void openSaveExportPicker() {
+        if (launchBusy || driverImportBusy || saveTransferBusy || !hasExportableSaves) return;
+        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("application/zip");
+        intent.putExtra(Intent.EXTRA_TITLE, SaveDataManager.defaultExportZipName());
+        startActivityForResult(intent, REQ_EXPORT_SAVES);
+    }
+
+    private void openSaveImportPicker() {
+        if (launchBusy || driverImportBusy || saveTransferBusy) return;
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("*/*");
+        intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        startActivityForResult(intent, REQ_IMPORT_SAVES);
+    }
+
+    private void refreshSaveStatusAsync(final String overrideMessage, final boolean isError) {
+        ioExecutor.execute(() -> {
+            final SaveDataManager.SaveSummary summary = SaveDataManager.inspectSaves(LauncherActivity.this);
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                hasExportableSaves = summary.fileCount > 0;
+                updateSaveUiButtons();
+                if (txtSaveStatus != null) {
+                    if (overrideMessage != null && !overrideMessage.isEmpty()) {
+                        txtSaveStatus.setText(overrideMessage + "\n" + summary.formatStatusText());
+                        txtSaveStatus.setTextColor(getColor(isError ? R.color.status_err : R.color.status_ok));
+                    } else {
+                        txtSaveStatus.setText(summary.formatStatusText());
+                        txtSaveStatus.setTextColor(getColor(R.color.text_secondary));
+                    }
+                }
+            });
+        });
+    }
+
+    private void updateSaveUiButtons() {
+        boolean busy = launchBusy || driverImportBusy || saveTransferBusy;
+        if (btnExportSaves != null) {
+            boolean canExport = !busy && hasExportableSaves;
+            btnExportSaves.setEnabled(canExport);
+            btnExportSaves.setAlpha(canExport ? 1.0f : 0.4f);
+        }
+        if (btnImportSaves != null) {
+            btnImportSaves.setEnabled(!busy);
+            btnImportSaves.setAlpha(!busy ? 1.0f : 0.4f);
+        }
+    }
+
+    private void exportSavesAsync(final Uri outUri) {
+        if (outUri == null) return;
+        saveTransferBusy = true;
+        refreshStartButtonState();
+        if (txtSaveStatus != null) {
+            txtSaveStatus.setText(R.string.status_exporting_saves);
+            txtSaveStatus.setTextColor(getColor(R.color.status_warn));
+        }
+        ioExecutor.execute(() -> {
+            String msg;
+            boolean isErr = false;
+            try {
+                SaveDataManager.TransferResult res =
+                        SaveDataManager.exportToZipUri(LauncherActivity.this, outUri);
+                msg = String.format(Locale.US, "Exported %d save file(s) (%s) to .zip.",
+                        res.fileCount, SaveDataManager.formatBytes(res.totalBytes));
+            } catch (IOException e) {
+                isErr = true;
+                msg = "Export failed: " + (e.getMessage() != null ? e.getMessage() : "I/O error");
+            }
+            final String finalMsg = msg;
+            final boolean finalErr = isErr;
+            runOnUiThread(() -> {
+                saveTransferBusy = false;
+                refreshStartButtonState();
+                refreshSaveStatusAsync(finalMsg, finalErr);
+            });
+        });
+    }
+
+    private void importSavesAsync(final List<Uri> uris) {
+        if (uris == null || uris.isEmpty()) return;
+        saveTransferBusy = true;
+        refreshStartButtonState();
+        if (txtSaveStatus != null) {
+            txtSaveStatus.setText(R.string.status_importing_saves);
+            txtSaveStatus.setTextColor(getColor(R.color.status_warn));
+        }
+        ioExecutor.execute(() -> {
+            String msg;
+            boolean isErr = false;
+            try {
+                SaveDataManager.TransferResult res =
+                        SaveDataManager.importFromUris(LauncherActivity.this, uris);
+                msg = String.format(Locale.US, "Imported %d save file(s) (%s).",
+                        res.fileCount, SaveDataManager.formatBytes(res.totalBytes));
+            } catch (IOException e) {
+                isErr = true;
+                msg = "Import failed: " + (e.getMessage() != null ? e.getMessage() : "invalid save file");
+            }
+            final String finalMsg = msg;
+            final boolean finalErr = isErr;
+            runOnUiThread(() -> {
+                saveTransferBusy = false;
+                refreshStartButtonState();
+                refreshSaveStatusAsync(finalMsg, finalErr);
+            });
+        });
     }
 
     private VulkanDriverManager.DriverEntry getSelectedDriver() {
@@ -902,7 +1056,7 @@ public class LauncherActivity extends Activity
 
     private void updateDriverUiState(String overrideStatus, boolean isError) {
         VulkanDriverManager.DriverEntry active = getSelectedDriver();
-        boolean controlsEnabled = !launchBusy && !driverImportBusy;
+        boolean controlsEnabled = !launchBusy && !driverImportBusy && !saveTransferBusy;
         if (spnVulkanDriver != null) spnVulkanDriver.setEnabled(controlsEnabled);
         if (btnAddDriver != null)    btnAddDriver.setEnabled(controlsEnabled);
         if (btnRemoveDriver != null) {
@@ -990,7 +1144,7 @@ public class LauncherActivity extends Activity
     }
 
     private void removeSelectedCustomDriver() {
-        if (launchBusy || driverImportBusy) return;
+        if (launchBusy || driverImportBusy || saveTransferBusy) return;
         VulkanDriverManager.DriverEntry active = getSelectedDriver();
         if (!active.isCustom()) return;
         final String targetId = active.id;
@@ -1035,20 +1189,34 @@ public class LauncherActivity extends Activity
             }
             validateGameDirAsync(resolved);
         } else if (requestCode == REQ_PICK_DRIVER_ZIP && resultCode == RESULT_OK && data != null) {
-            List<Uri> uris = new ArrayList<>();
-            ClipData clip = data.getClipData();
-            if (clip != null && clip.getItemCount() > 0) {
-                for (int i = 0; i < clip.getItemCount(); ++i) {
-                    Uri u = clip.getItemAt(i).getUri();
-                    if (u != null) uris.add(u);
-                }
-            } else if (data.getData() != null) {
-                uris.add(data.getData());
-            }
+            List<Uri> uris = extractUrisFromIntent(data);
             if (!uris.isEmpty()) {
                 importDriverZipsAsync(uris);
             }
+        } else if (requestCode == REQ_EXPORT_SAVES && resultCode == RESULT_OK
+                && data != null && data.getData() != null) {
+            exportSavesAsync(data.getData());
+        } else if (requestCode == REQ_IMPORT_SAVES && resultCode == RESULT_OK && data != null) {
+            List<Uri> uris = extractUrisFromIntent(data);
+            if (!uris.isEmpty()) {
+                importSavesAsync(uris);
+            }
         }
+    }
+
+    private static List<Uri> extractUrisFromIntent(Intent data) {
+        List<Uri> uris = new ArrayList<>();
+        if (data == null) return uris;
+        ClipData clip = data.getClipData();
+        if (clip != null && clip.getItemCount() > 0) {
+            for (int i = 0; i < clip.getItemCount(); ++i) {
+                Uri u = clip.getItemAt(i).getUri();
+                if (u != null) uris.add(u);
+            }
+        } else if (data.getData() != null) {
+            uris.add(data.getData());
+        }
+        return uris;
     }
 
     @Override
@@ -1124,7 +1292,7 @@ public class LauncherActivity extends Activity
     }
 
     private void refreshStartButtonState() {
-        boolean busy = launchBusy || driverImportBusy;
+        boolean busy = launchBusy || driverImportBusy || saveTransferBusy;
         btnStart.setEnabled(gameDirValid && !busy);
         btnSelectGameDir.setEnabled(!busy);
         spnGraphicsPreset.setEnabled(!busy);
@@ -1137,6 +1305,7 @@ public class LauncherActivity extends Activity
             btnRemoveDriver.setEnabled(canRemove);
             btnRemoveDriver.setAlpha(canRemove ? 1.0f : 0.4f);
         }
+        updateSaveUiButtons();
         if (!launchBusy) {
             btnStart.setText(R.string.btn_start);
             launchProgress.setVisibility(View.GONE);
@@ -1144,7 +1313,7 @@ public class LauncherActivity extends Activity
     }
 
     private void startEngineLaunch() {
-        if (!gameDirValid || selectedGameDir == null || launchBusy) {
+        if (!gameDirValid || selectedGameDir == null || launchBusy || driverImportBusy || saveTransferBusy) {
             return;
         }
         savePreferences();
@@ -1311,6 +1480,7 @@ public class LauncherActivity extends Activity
                 txtEngineStatus.setText(message);
                 txtEngineStatus.setTextColor(getColor(R.color.text_secondary));
                 refreshStartButtonState();
+                refreshSaveStatusAsync(null, false);
             } else if (stage >= 100) {
                 launchBusy = false;
                 gameplayActive = true;
@@ -1362,6 +1532,7 @@ public class LauncherActivity extends Activity
             txtEngineStatus.setText(message);
             txtEngineStatus.setTextColor(getColor(R.color.status_err));
             refreshStartButtonState();
+            refreshSaveStatusAsync(null, false);
         });
     }
 

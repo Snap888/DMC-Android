@@ -453,7 +453,7 @@ int dmc_validate_exe(const char *exe_path,
 
     if (pe.image_base != DMC_VA_EXE_BASE || pe.size_of_image != DMC_EXE_EXPECTED_IMG_SIZE) {
         snprintf(report->error_msg, sizeof(report->error_msg),
-                 "Unexpected PE layout: ImageBase=0x%08X (expected 0x%08X), SizeOfImage=0x%08X (expected 0x%08X)",
+                 "Unexpected PE layout: ImageBase=0x%08X (expected 0x%08X), SizeOfImage=0x%08X (expected 0x%08X) — unsupported game build; requires PC Steam Build 361935 (45,903,360 B)",
                  pe.image_base, DMC_VA_EXE_BASE, pe.size_of_image, DMC_EXE_EXPECTED_IMG_SIZE);
         return -1;
     }
@@ -473,14 +473,14 @@ int dmc_validate_exe(const char *exe_path,
 
     if (fsize != spec->expected_size) {
         snprintf(report->error_msg, sizeof(report->error_msg),
-                 "DMC-DevilMayCry.exe size mismatch: got %llu B, expected %llu B",
+                 "DMC-DevilMayCry.exe size mismatch: got %llu B, expected %llu B — unsupported game build; requires PC Steam Build 361935",
                  (unsigned long long)fsize, (unsigned long long)spec->expected_size);
         return -1;
     }
 
     if (!dmc_sha256_matches_hex(digest, spec->expected_sha256)) {
         snprintf(report->error_msg, sizeof(report->error_msg),
-                 "DMC-DevilMayCry.exe SHA-256 mismatch: got %.16s..., expected %.16s...",
+                 "DMC-DevilMayCry.exe SHA-256 mismatch: got %.16s..., expected %.16s... — modified or unsupported build; requires PC Steam Build 361935 (45,903,360 B)",
                  report->exe_sha256_hex, spec->expected_sha256);
         return -1;
     }

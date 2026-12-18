@@ -627,13 +627,81 @@ static void delete_cs_slot(uint32_t guest_va) {
 /* =========================================================================
  * File I/O & Directory Enumeration Shims
  * ========================================================================= */
-/* ---- Touch-HUD map context (front-end vs. gameplay), see dmc_vfs_map_context() ---- */
+/* ---- Touch-HUD map & stage context (front-end vs. gameplay + mission #), see dmc_vfs_map_context() ---- */
 static uint32_t g_k32_map_ctx = DMC_MAPCTX_UNKNOWN;
+static uint32_t g_k32_stage_id = DMC_STAGE_NONE;
 static uint32_t g_k32_map_serial = 0u;
 
 static int k32_name_ends_with_ci(const char *s, size_t len, const char *suffix) {
     size_t n = strlen(suffix);
     return len >= n && dmc_strnicmp(s + len - n, suffix, n) == 0;
+}
+
+static int k32_parse_uint_range(const char *s, size_t len, uint32_t *out) {
+    if (len == 0u || len > 4u) return 0;
+    uint32_t v = 0u;
+    for (size_t i = 0; i < len; ++i) {
+        char ch = s[i];
+        if (ch < '0' || ch > '9') return 0;
+        v = v * 10u + (uint32_t)(ch - '0');
+    }
+    *out = v;
+    return 1;
+}
+
+uint32_t dmc_vfs_parse_stage_from_path(const char *win_path) {
+    if (!win_path || !*win_path) return DMC_STAGE_NONE;
+    const char *base = win_path;
+    for (const char *p = win_path; *p; ++p) {
+        if (*p == '\\' || *p == '/') base = p + 1;
+    }
+    size_t len = strlen(base);
+
+    if (dmc_strnicmp(base, "BloodyPalaceArena.upk", 22) == 0 ||
+        dmc_strnicmp(base, "BloodyPalace_Main.upk", 22) == 0 ||
+        dmc_strnicmp(base, "BloodyPalaceBoss_Main.upk", 26) == 0) {
+        return DMC_STAGE_BLOODY_PALACE;
+    }
+    if (dmc_strnicmp(base, "Dojo_Standalone.upk", 20) == 0) {
+        return DMC_STAGE_TRAINING;
+    }
+    if (dmc_strnicmp(base, "Ch00_Cityscape_Main.upk", 24) == 0) {
+        return 1u;
+    }
+    if (len <= 9u || !k32_name_ends_with_ci(base, len, "_main.upk")) {
+        return DMC_STAGE_NONE;
+    }
+    size_t stem_len = len - 9u;
+
+    /* Main campaign: Ch9a -> Mission 8 (Eyeless), Ch9b -> Mission 9 (Devil Inside) */
+    if (stem_len == 4u) {
+        if (dmc_strnicmp(base, "Ch9a", 4) == 0) return 8u;
+        if (dmc_strnicmp(base, "Ch9b", 4) == 0) return 9u;
+    }
+    /* Main campaign: Ch1=M1, Ch2=M2, Ch4..Ch8=M3..M7, Ch10..Ch20=M10..M20 (DefaultGame.ini) */
+    if (stem_len >= 3u && dmc_strnicmp(base, "Ch", 2) == 0) {
+        uint32_t ch = 0u;
+        if (k32_parse_uint_range(base + 2, stem_len - 2u, &ch)) {
+            if (ch == 1u || ch == 2u || ch == 3u) return ch;
+            if (ch >= 4u && ch <= 8u) return ch - 1u;
+            if (ch >= 10u && ch <= 20u) return ch;
+        }
+    }
+    /* Vergil's Downfall DLC: DLC1_Ch1_main.upk .. DLC1_Ch6_main.upk */
+    if (stem_len == 8u && dmc_strnicmp(base, "DLC1_Ch", 7) == 0) {
+        char d = base[7];
+        if (d >= '1' && d <= '6') {
+            return DMC_STAGE_VERGIL_BASE + (uint32_t)(d - '0');
+        }
+    }
+    /* Secret Missions: SecretMission01_Main.upk .. SecretMission21_Main.upk */
+    if (stem_len >= 14u && dmc_strnicmp(base, "SecretMission", 13) == 0) {
+        uint32_t sm = 0u;
+        if (k32_parse_uint_range(base + 13, stem_len - 13u, &sm) && sm >= 1u && sm <= 21u) {
+            return DMC_STAGE_SECRET_BASE + sm;
+        }
+    }
+    return DMC_STAGE_NONE;
 }
 
 static void k32_note_map_package(const char *win_path) {
@@ -643,19 +711,26 @@ static void k32_note_map_package(const char *win_path) {
     }
     size_t len = strlen(base);
     uint32_t ctx;
+    uint32_t stage = DMC_STAGE_NONE;
     if (dmc_strnicmp(base, "MainMenu_Startup.upk", 21) == 0) {
         ctx = DMC_MAPCTX_FRONTEND;
-    } else if (k32_name_ends_with_ci(base, len, "_main.upk") ||
-               dmc_strnicmp(base, "BloodyPalaceArena.upk", 22) == 0) {
-        ctx = DMC_MAPCTX_GAMEPLAY;
+        stage = DMC_STAGE_NONE;
     } else {
-        return;
+        stage = dmc_vfs_parse_stage_from_path(base);
+        if (stage != DMC_STAGE_NONE || k32_name_ends_with_ci(base, len, "_main.upk")) {
+            ctx = DMC_MAPCTX_GAMEPLAY;
+        } else {
+            return;
+        }
     }
-    if (__atomic_load_n(&g_k32_map_ctx, __ATOMIC_RELAXED) != ctx) {
+    uint32_t prev_ctx = __atomic_load_n(&g_k32_map_ctx, __ATOMIC_RELAXED);
+    uint32_t prev_stage = __atomic_load_n(&g_k32_stage_id, __ATOMIC_RELAXED);
+    if (prev_ctx != ctx || prev_stage != stage) {
         __atomic_store_n(&g_k32_map_ctx, ctx, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_k32_stage_id, stage, __ATOMIC_RELAXED);
         __atomic_add_fetch(&g_k32_map_serial, 1u, __ATOMIC_RELEASE);
-        dmc_hle_log("UICTX", "Map context -> %s ('%s')",
-                    ctx == DMC_MAPCTX_FRONTEND ? "FRONTEND" : "GAMEPLAY", base);
+        dmc_hle_log("UICTX", "Map context -> %s stage=%u ('%s')",
+                    ctx == DMC_MAPCTX_FRONTEND ? "FRONTEND" : "GAMEPLAY", stage, base);
     }
 }
 
@@ -663,6 +738,11 @@ uint32_t dmc_vfs_map_context(void) {
     uint32_t serial = __atomic_load_n(&g_k32_map_serial, __ATOMIC_ACQUIRE);
     uint32_t ctx = __atomic_load_n(&g_k32_map_ctx, __ATOMIC_RELAXED);
     return (serial << 8) | (ctx & 0xFFu);
+}
+
+uint32_t dmc_vfs_current_stage(void) {
+    (void)__atomic_load_n(&g_k32_map_serial, __ATOMIC_ACQUIRE);
+    return __atomic_load_n(&g_k32_stage_id, __ATOMIC_RELAXED);
 }
 
 static uint32_t k32_create_file_common(CPU *c, const char *win_path, uint32_t access, uint32_t disp) {

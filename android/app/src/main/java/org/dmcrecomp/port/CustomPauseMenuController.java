@@ -97,6 +97,8 @@ public final class CustomPauseMenuController
     private final SeekBar seekPauseCamSens;
     private final TextView txtPauseCamSensValue;
     private final Switch swPauseComboFlow;
+    private final Switch swPauseHideUnacquired;
+    private final TextView txtPauseDetectedStage;
     private final TextView btnModeAuto;
     private final TextView btnModeCombat;
     private final TextView btnModeMenu;
@@ -209,6 +211,8 @@ public final class CustomPauseMenuController
         seekPauseCamSens       = rootView.findViewById(R.id.seekPauseCamSens);
         txtPauseCamSensValue   = rootView.findViewById(R.id.txtPauseCamSensValue);
         swPauseComboFlow       = rootView.findViewById(R.id.swPauseComboFlow);
+        swPauseHideUnacquired  = rootView.findViewById(R.id.swPauseHideUnacquired);
+        txtPauseDetectedStage  = rootView.findViewById(R.id.txtPauseDetectedStage);
         btnModeAuto            = rootView.findViewById(R.id.btnModeAuto);
         btnModeCombat          = rootView.findViewById(R.id.btnModeCombat);
         btnModeMenu            = rootView.findViewById(R.id.btnModeMenu);
@@ -540,6 +544,14 @@ public final class CustomPauseMenuController
             hostCallbacks.setComboFlowEnabled(isChecked);
         });
 
+        swPauseHideUnacquired.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            if (suppressUiEvents) return;
+            liveConfig.hideUnacquiredWeapons = isChecked;
+            liveConfig.save(activity);
+            touchOverlay.setHideUnacquiredWeapons(isChecked);
+            hostCallbacks.onHudConfigChanged(liveConfig);
+        });
+
         btnModeAuto.setOnClickListener(v -> applyHudModeOverride(HudLayoutConfig.MODE_OVERRIDE_AUTO));
         btnModeCombat.setOnClickListener(v -> applyHudModeOverride(HudLayoutConfig.MODE_OVERRIDE_COMBAT));
         btnModeMenu.setOnClickListener(v -> applyHudModeOverride(HudLayoutConfig.MODE_OVERRIDE_MENU));
@@ -625,6 +637,11 @@ public final class CustomPauseMenuController
                 activity.getString(R.string.camera_sens_value, sensX10 / 10, sensX10 % 10));
 
         swPauseComboFlow.setChecked(hostCallbacks.isComboFlowEnabled());
+        swPauseHideUnacquired.setChecked(liveConfig.hideUnacquiredWeapons);
+        int stage = touchOverlay.refreshDetectedStage();
+        txtPauseDetectedStage.setText(activity.getString(
+                R.string.pause_opt_detected_stage_fmt,
+                TouchGamepadOverlayView.formatStageLabel(stage)));
         swPauseShowFps.setChecked(liveConfig.showFps);
 
         updateSidebarLayoutPills();

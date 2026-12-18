@@ -11,7 +11,7 @@ android {
         applicationId 'org.dmcrecomp.port'
         minSdk 29
         targetSdk 34
-        versionCode 46
+        versionCode 47
         versionName '0.7.12'
 
         ndk {

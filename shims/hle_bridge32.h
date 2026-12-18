@@ -163,11 +163,26 @@ static inline void dmc_engine_pause_safepoint(void) {
 }
 
 /* Touch-HUD UI context from persistent map package opens:
- * low 8 bits = DMC_MAPCTX_*, upper bits = change serial (bumps on every map context switch). */
+ * low 8 bits = DMC_MAPCTX_*, upper bits = change serial (bumps on every map/stage switch). */
 #define DMC_MAPCTX_UNKNOWN  0u
 #define DMC_MAPCTX_FRONTEND 1u /* MainMenu_Startup.upk */
-#define DMC_MAPCTX_GAMEPLAY 2u /* *_main.upk mission maps, BloodyPalaceArena.upk */
+#define DMC_MAPCTX_GAMEPLAY 2u /* *_main.upk mission maps, BloodyPalaceArena.upk, Dojo_Standalone.upk */
 uint32_t dmc_vfs_map_context(void);
+
+/* Detected gameplay stage from persistent map package opens:
+ *   0        = none / front-end / unknown
+ *   1..20    = Main Campaign Missions 1..20 (Ch1=1, Ch2=2, Ch4=3..Ch8=7, Ch9a=8, Ch9b=9, Ch10..20=10..20)
+ *   100      = Bloody Palace
+ *   101..106 = Vergil's Downfall DLC Missions 1..6
+ *   107      = Training / Dojo (Dojo_Standalone.upk)
+ *   201..221 = Secret Missions 1..21 */
+#define DMC_STAGE_NONE          0u
+#define DMC_STAGE_BLOODY_PALACE 100u
+#define DMC_STAGE_VERGIL_BASE   100u
+#define DMC_STAGE_TRAINING      107u
+#define DMC_STAGE_SECRET_BASE   200u
+uint32_t dmc_vfs_current_stage(void);
+uint32_t dmc_vfs_parse_stage_from_path(const char *win_path);
 
 /* Unified Audio Mixer (IXAudio2 2.7 + Wwise DirectSound8 + Bink -> Android AAudio) */
 typedef struct {

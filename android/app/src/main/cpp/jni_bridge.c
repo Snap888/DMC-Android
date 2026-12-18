@@ -679,6 +679,14 @@ Java_org_dmcrecomp_port_NativeEngineBridge_nativeGetUiContext(
     return (jint)out;
 }
 
+JNIEXPORT jint JNICALL
+Java_org_dmcrecomp_port_NativeEngineBridge_nativeGetCurrentStage(
+        JNIEnv *env, jclass clazz) {
+    (void)env;
+    (void)clazz;
+    return (jint)dmc_vfs_current_stage();
+}
+
 JNIEXPORT void JNICALL
 Java_org_dmcrecomp_port_NativeEngineBridge_nativeSetEnginePaused(
         JNIEnv *env, jclass clazz, jboolean paused) {

@@ -58,13 +58,27 @@ uint8_t *g_guest_mem = NULL;
 #define HLE_MOCK_RHI_LOCK_TEX2D    0xE5000200u
 #define HLE_MOCK_RHI_UNLOCK_TEX2D  0xE5000208u
 #define HLE_MOCK_RHI_RELEASE_TEX   0xE5000210u
+#define HLE_MOCK_FARCHIVE_COUNTB   0xE5000300u
+#define HLE_MOCK_FARCHIVE_SER      0xE5000308u
 
-static uint32_t g_mock_rhi_dest_va     = 0;
-static uint32_t g_mock_rhi_dest_stride = 0;
-static int      g_mock_rhi_locks       = 0;
-static int      g_mock_rhi_unlocks     = 0;
-static int      g_mock_rhi_releases    = 0;
-static int      g_mock_xadd_calls      = 0;
+static uint32_t  g_mock_rhi_dest_va     = 0;
+static uint32_t  g_mock_rhi_dest_stride = 0;
+static int       g_mock_rhi_locks       = 0;
+static int       g_mock_rhi_unlocks     = 0;
+static int       g_mock_rhi_releases    = 0;
+static int       g_mock_xadd_calls      = 0;
+
+/* Mock FArchive + appRealloc state for Suite 7 (L_005470F0 TArray<WORD> 120k-iter regression) */
+static const uint8_t *g_ar_in_buf    = NULL;
+static uint8_t       *g_ar_out_buf   = NULL;
+static uint32_t       g_ar_len       = 0;
+static uint32_t       g_ar_pos       = 0;
+static int            g_ar_is_load   = 1;
+static uint32_t       g_ar_skip_ser  = 1u;
+static uint32_t       g_ar_ser_calls = 0;
+static uintptr_t      g_ar_sp_min    = UINTPTR_MAX;
+static uintptr_t      g_ar_sp_max    = 0;
+static uint32_t       g_ar_heap_next = 0x05000000u;
 
 static void handle_mock_hle(CPU *c, uint32_t va) {
     if (va == HLE_MOCK_INTERLOCKED_XADD) {
@@ -109,6 +123,33 @@ static void handle_mock_hle(CPU *c, uint32_t va) {
         g_mock_rhi_releases++;
         return;
     }
+    if (va == HLE_MOCK_FARCHIVE_COUNTB) {
+        /* __thiscall void FArchive::CountBytes(SIZE_T InNum, SIZE_T InMax) */
+        c->esp += 12u; /* ret + 2 args */
+        return;
+    }
+    if (va == HLE_MOCK_FARCHIVE_SER) {
+        /* __thiscall void FArchive::Serialize(void *V, INT Length) */
+        volatile uint8_t sp_probe = 0;
+        uintptr_t sp_now = (uintptr_t)&sp_probe;
+        uint32_t dst_va = rd32(c->esp + 4u);
+        uint32_t len    = rd32(c->esp + 8u);
+        if (g_ar_ser_calls >= g_ar_skip_ser) { /* exclude initial NewNum count read(s) inside L_00408610 */
+            if (sp_now < g_ar_sp_min) g_ar_sp_min = sp_now;
+            if (sp_now > g_ar_sp_max) g_ar_sp_max = sp_now;
+        }
+        if (g_ar_pos + len <= g_ar_len) {
+            if (g_ar_is_load) {
+                memcpy(g_guest_mem + (size_t)dst_va, g_ar_in_buf + g_ar_pos, len);
+            } else {
+                memcpy(g_ar_out_buf + g_ar_pos, g_guest_mem + (size_t)dst_va, len);
+            }
+            g_ar_pos += len;
+        }
+        g_ar_ser_calls++;
+        c->esp += 12u; /* ret + 2 args */
+        return;
+    }
     fprintf(stderr, "UNEXPECTED dispatch(0x%08X)\n", va);
     exit(2);
 }
@@ -122,10 +163,31 @@ void dmc_recomp_todo(CPU *c, uint32_t va, const char *what) {
     (void)c; fprintf(stderr, "UNEXPECTED todo(0x%08X: %s)\n", va, what); exit(2);
 }
 
-/* Direct-call stubs referenced by pristine L_00766BA0 (memcpy thunk + assert cold path) */
+/* Direct-call stubs referenced by pristine L_00766BA0 / L_005470F0 */
 void L_0208F58C(CPU *c) { handle_mock_hle(c, HLE_MOCK_CRT_MEMCPY); }
 void L_004A43A0(CPU *c) { (void)c; fprintf(stderr, "UNEXPECTED assert L_004A43A0\n"); exit(2); }
 void L_004A4BA0(CPU *c) { (void)c; fprintf(stderr, "UNEXPECTED assert L_004A4BA0\n"); exit(2); }
+void L_0043C4E0(CPU *c) {
+    /* __cdecl void *appRealloc(void *Original, DWORD Count, DWORD Alignment) */
+    uint32_t orig  = rd32(c->esp + 4u);
+    uint32_t count = rd32(c->esp + 8u);
+    uint32_t align = rd32(c->esp + 12u);
+    if (align < 16u) align = 16u;
+    if (count == 0u) {
+        c->eax = 0u;
+    } else {
+        uint32_t p = (g_ar_heap_next + (align - 1u)) & ~(align - 1u);
+        g_ar_heap_next = p + count;
+        if (orig) memcpy(g_guest_mem + p, g_guest_mem + orig, count);
+        c->eax = p;
+    }
+    c->esp += 4u;
+}
+void L_00408DF0(CPU *c) {
+    /* __cdecl INT DefaultCalculateSlack(INT NumElements, INT NumAllocated, SIZE_T BytesPerElement) */
+    c->eax = rd32(c->esp + 4u);
+    c->esp += 4u;
+}
 
 /* Externs compiled verbatim from pristine TUs (orig_*) and *_fast.c TUs (fast_*) */
 extern void orig_L_11303400(CPU *c);
@@ -142,6 +204,8 @@ extern void orig_L_00402380(CPU *c);
 extern void fast_L_00402380(CPU *c);
 extern void orig_L_00A30850(CPU *c);
 extern void fast_L_00A30850(CPU *c);
+extern void orig_L_005470F0(CPU *c);
+extern void fast_L_005470F0(CPU *c);
 
 static int g_pass = 0, g_fail = 0;
 #define CHECK(cond, msg, ...) do { \
@@ -1022,6 +1086,167 @@ static void test_suite6_fpu_cw_and_ntanim_regression(void) {
           bad_2380);
 }
 
+/* =========================================================================
+ * Suite 7: Regression test for GitHub issue (REDMAGIC Astra / Snapdragon 8 Elite)
+ *          L_005470F0 / L_00547167 (operator<<(FArchive&, TArray<WORD>&))
+ *          Verifies exact A/B parity AND ZERO host stack growth across 120,000
+ *          elements (old non-TCO HotRegs codegen grew 0x2b0 B/iter -> 82 MB!).
+ * ========================================================================= */
+static void run_tarray_word_case(void (*fn)(CPU *), uint32_t ar_va, uint32_t arr_va,
+                                 const uint8_t *in_buf, uint8_t *out_buf, uint32_t buf_len,
+                                 int is_load, int byte_swap, CPU *out_cpu,
+                                 uintptr_t *out_sp_delta, uint32_t *out_ser_calls) {
+    const uint32_t VTABLE_VA = 0x04150000u;
+    const uint32_t STACK_VA  = 0x0415F000u;
+    memset(g_guest_mem + VTABLE_VA, 0, 0x40u);
+    wr32(VTABLE_VA + 0x04u, HLE_MOCK_FARCHIVE_SER);
+    wr32(VTABLE_VA + 0x14u, HLE_MOCK_FARCHIVE_COUNTB);
+
+    memset(g_guest_mem + ar_va, 0, 0x80u);
+    wr32(ar_va + 0x00u, VTABLE_VA);
+    wr32(ar_va + 0x10u, (uint32_t)(is_load ? 1u : 0u));
+    wr32(ar_va + 0x48u, (uint32_t)(byte_swap ? 1u : 0u));
+
+    g_ar_in_buf    = in_buf;
+    g_ar_out_buf   = out_buf;
+    g_ar_len       = buf_len;
+    g_ar_pos       = 0;
+    g_ar_is_load   = is_load;
+    g_ar_skip_ser  = byte_swap ? 4u : 1u;
+    g_ar_ser_calls = 0;
+    g_ar_sp_min    = UINTPTR_MAX;
+    g_ar_sp_max    = 0;
+
+    CPU c;
+    memset(&c, 0, sizeof(c));
+    c.esp = STACK_VA;
+    /* __cdecl FArchive& operator<<(FArchive& Ar, TArray<WORD>& A) */
+    push32(&c, arr_va);
+    push32(&c, ar_va);
+    push32(&c, 0x5470F001u);
+    fn(&c);
+
+    if (out_cpu) *out_cpu = c;
+    if (out_sp_delta) *out_sp_delta = (g_ar_sp_max >= g_ar_sp_min) ? (g_ar_sp_max - g_ar_sp_min) : 0u;
+    if (out_ser_calls) *out_ser_calls = g_ar_ser_calls;
+}
+
+static void test_suite7_tarray_word_zero_stack_growth(void) {
+    const uint32_t AR_VA    = 0x04151000u;
+    const uint32_t ARRA_VA  = 0x04152000u;
+    const uint32_t ARRB_VA  = 0x04152100u;
+    const uint32_t N_BIG    = 120000u;
+    const uint32_t BUF_SZ   = 4u + N_BIG * 2u;
+
+    uint8_t *in_buf = (uint8_t *)malloc(BUF_SZ);
+    uint8_t *save_a = (uint8_t *)malloc(4u + 512u * 2u);
+    uint8_t *save_b = (uint8_t *)malloc(4u + 512u * 2u);
+    if (!in_buf || !save_a || !save_b) { fprintf(stderr, "OOM in Suite 7\n"); exit(1); }
+
+    /* 7a. Empty array (count = 0) */
+    {
+        uint32_t zero = 0u;
+        memcpy(in_buf, &zero, 4);
+        g_ar_heap_next = 0x05000000u;
+        wr32(ARRA_VA, 0u); wr32(ARRA_VA + 4u, 0u); wr32(ARRA_VA + 8u, 0u);
+        wr32(ARRB_VA, 0u); wr32(ARRB_VA + 4u, 0u); wr32(ARRB_VA + 8u, 0u);
+        CPU ca, cb;
+        run_tarray_word_case(orig_L_005470F0, AR_VA, ARRA_VA, in_buf, NULL, 4u, 1, 0, &ca, NULL, NULL);
+        run_tarray_word_case(fast_L_005470F0, AR_VA, ARRB_VA, in_buf, NULL, 4u, 1, 0, &cb, NULL, NULL);
+        CHECK(compare_cpu_gpr_flags(&ca, &cb, "L_005470F0(count=0)") &&
+              rd32(ARRA_VA + 4u) == 0u && rd32(ARRB_VA + 4u) == 0u,
+              "L_005470F0 count=0 orig vs fast parity");
+    }
+
+    /* 7b. Byte-swapped load path (exercises L_00547180 inside fused loop, 512 elements) */
+    {
+        const uint32_t N_BS = 512u;
+        uint32_t bs_sz = 4u + N_BS * 2u;
+        in_buf[0] = (uint8_t)((N_BS >> 24) & 0xFFu);
+        in_buf[1] = (uint8_t)((N_BS >> 16) & 0xFFu);
+        in_buf[2] = (uint8_t)((N_BS >>  8) & 0xFFu);
+        in_buf[3] = (uint8_t)(N_BS & 0xFFu);
+        for (uint32_t i = 0; i < N_BS; ++i) {
+            uint16_t v = (uint16_t)((i * 257u) ^ 0xA55Au);
+            in_buf[4u + i * 2u + 0u] = (uint8_t)(v >> 8);
+            in_buf[4u + i * 2u + 1u] = (uint8_t)(v & 0xFFu);
+        }
+        g_ar_heap_next = 0x05000000u;
+        wr32(ARRA_VA, 0u); wr32(ARRA_VA + 4u, 0u); wr32(ARRA_VA + 8u, 0u);
+        wr32(ARRB_VA, 0u); wr32(ARRB_VA + 4u, 0u); wr32(ARRB_VA + 8u, 0u);
+        CPU ca, cb;
+        uintptr_t sp_delta_fast = 0;
+        run_tarray_word_case(orig_L_005470F0, AR_VA, ARRA_VA, in_buf, NULL, bs_sz, 1, 1, &ca, NULL, NULL);
+        run_tarray_word_case(fast_L_005470F0, AR_VA, ARRB_VA, in_buf, NULL, bs_sz, 1, 1, &cb, &sp_delta_fast, NULL);
+        uint32_t pa = rd32(ARRA_VA), pb = rd32(ARRB_VA);
+        int ok = compare_cpu_gpr_flags(&ca, &cb, "L_005470F0(bswap=512)")
+              && rd32(ARRA_VA + 4u) == N_BS && rd32(ARRB_VA + 4u) == N_BS
+              && memcmp(g_guest_mem + pa, g_guest_mem + pb, N_BS * 2u) == 0
+              && rd16(pb + 0u) == (uint16_t)(0xA55Au)
+              && sp_delta_fast == 0u;
+        CHECK(ok, "L_005470F0 byte-swapped 512 elems parity & 0B stack growth (sp_delta=%zu)", (size_t)sp_delta_fast);
+    }
+
+    /* 7c. 120,000-element load path (exact GitHub issue crash path: L_00547167->7198->71A4->7167) */
+    {
+        memcpy(in_buf, &N_BIG, 4);
+        uint32_t rng = 0xCAFEBABEu;
+        for (uint32_t i = 0; i < N_BIG; ++i) {
+            uint16_t v = (uint16_t)(xorshift32(&rng) & 0xFFFFu);
+            memcpy(in_buf + 4u + i * 2u, &v, 2);
+        }
+        g_ar_heap_next = 0x05100000u;
+        wr32(ARRA_VA, 0u); wr32(ARRA_VA + 4u, 0u); wr32(ARRA_VA + 8u, 0u);
+        wr32(ARRB_VA, 0u); wr32(ARRB_VA + 4u, 0u); wr32(ARRB_VA + 8u, 0u);
+
+        CPU ca, cb;
+        uintptr_t sp_delta_orig = 0, sp_delta_fast = 0;
+        uint32_t ser_orig = 0, ser_fast = 0;
+        double t0 = now_ms();
+        run_tarray_word_case(orig_L_005470F0, AR_VA, ARRA_VA, in_buf, NULL, BUF_SZ, 1, 0, &ca, &sp_delta_orig, &ser_orig);
+        double ms_orig = now_ms() - t0;
+
+        t0 = now_ms();
+        run_tarray_word_case(fast_L_005470F0, AR_VA, ARRB_VA, in_buf, NULL, BUF_SZ, 1, 0, &cb, &sp_delta_fast, &ser_fast);
+        double ms_fast = now_ms() - t0;
+
+        uint32_t pa = rd32(ARRA_VA), pb = rd32(ARRB_VA);
+        int data_ok = (rd32(ARRA_VA + 4u) == N_BIG && rd32(ARRB_VA + 4u) == N_BIG &&
+                       memcmp(g_guest_mem + pa, in_buf + 4u, N_BIG * 2u) == 0 &&
+                       memcmp(g_guest_mem + pb, in_buf + 4u, N_BIG * 2u) == 0);
+        printf("[SUITE 7] L_005470F0 TArray<WORD>[%u]: orig=%.2f ms (sp_delta=%zu B) vs fast=%.2f ms (sp_delta=%zu B) -> %.2fx\n",
+               N_BIG, ms_orig, (size_t)sp_delta_orig, ms_fast, (size_t)sp_delta_fast,
+               ms_fast > 0.0 ? ms_orig / ms_fast : 0.0);
+        CHECK(compare_cpu_gpr_flags(&ca, &cb, "L_005470F0(120k)") && data_ok &&
+              ser_orig == N_BIG + 1u && ser_fast == N_BIG + 1u,
+              "L_005470F0 120,000-element TArray<WORD> bit-exact parity");
+        CHECK(sp_delta_fast == 0u,
+              "L_005470F0_fast ZERO host stack growth across 120,000 iterations (sp_delta=%zu B)",
+              (size_t)sp_delta_fast);
+    }
+
+    /* 7d. Save path (ArIsLoading = 0 -> L_005471B2 fused branch, 512 elements) */
+    {
+        const uint32_t N_SV = 512u;
+        uint32_t sv_sz = 4u + N_SV * 2u;
+        uint32_t src_va = 0x05400000u;
+        for (uint32_t i = 0; i < N_SV; ++i) wr16(src_va + i * 2u, (uint16_t)(i * 31u + 7u));
+        wr32(ARRA_VA, src_va); wr32(ARRA_VA + 4u, N_SV); wr32(ARRA_VA + 8u, N_SV);
+        memset(save_a, 0xAA, sv_sz);
+        memset(save_b, 0xBB, sv_sz);
+        CPU ca, cb;
+        run_tarray_word_case(orig_L_005470F0, AR_VA, ARRA_VA, NULL, save_a, sv_sz, 0, 0, &ca, NULL, NULL);
+        run_tarray_word_case(fast_L_005470F0, AR_VA, ARRA_VA, NULL, save_b, sv_sz, 0, 0, &cb, NULL, NULL);
+        CHECK(compare_cpu_gpr_flags(&ca, &cb, "L_005470F0(save=512)") &&
+              memcmp(save_a, save_b, sv_sz) == 0,
+              "L_005470F0 save path (L_005471B2) 512 elems orig vs fast parity");
+    }
+
+    free(in_buf);
+    free(save_a);
+    free(save_b);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
@@ -1043,6 +1268,7 @@ int main(void) {
     test_suite4_ue3_L_00766BA0();
     test_suite5_ue3_math();
     test_suite6_fpu_cw_and_ntanim_regression();
+    test_suite7_tarray_word_zero_stack_growth();
 
     printf("=== test_hot_fast_host: %d PASS, %d FAIL ===\n", g_pass, g_fail);
 

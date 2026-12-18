@@ -101,6 +101,15 @@ public class NativeEngineBridge {
 
     public static native int nativeGetUiContext();
 
+    /** Detected gameplay stage IDs matching shims/hle_bridge32.h (DMC_STAGE_*). */
+    public static final int STAGE_NONE          = 0;
+    public static final int STAGE_BLOODY_PALACE = 100;
+    public static final int STAGE_VERGIL_BASE   = 100; /* + 1..6 */
+    public static final int STAGE_TRAINING      = 107;
+    public static final int STAGE_SECRET_BASE   = 200; /* + 1..21 */
+
+    public static native int nativeGetCurrentStage();
+
     public static native void nativeSetEnginePaused(boolean paused);
     public static native boolean nativeIsEnginePaused();
 
