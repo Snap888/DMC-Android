@@ -5,9 +5,20 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      game_artifact_run_id:
+        description: "Optional Actions run ID containing a private DmC game-data artifact"
+        required: false
+        type: string
+      game_artifact_name:
+        description: "Artifact name containing the original PC game folder"
+        required: false
+        default: "dmc-game-input"
+        type: string
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: dmc-android-apk-${{ github.ref }}
@@ -15,41 +26,95 @@ concurrency:
 
 jobs:
   build-debug-apk:
-    name: Build ARM64 Debug APK
+    name: Generate game code and build ARM64 Debug APK
     runs-on: ubuntu-22.04
-    timeout-minutes: 120
+    timeout-minutes: 180
     steps:
       - name: Checkout source and submodules
         uses: actions/checkout@v4
         with:
           submodules: recursive
           fetch-depth: 0
+
+      - name: Download private game-data artifact (optional)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.game_artifact_run_id != '' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.game_artifact_name }}
+          run-id: ${{ inputs.game_artifact_run_id }}
+          github-token: ${{ github.token }}
+          path: game-input
+
+      - name: Locate original game files
+        id: game
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f "Binaries/Win32/DMC-DevilMayCry.exe" ]]; then
+            echo "dir=$GITHUB_WORKSPACE" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ -d game-input ]]; then
+            exe="$(find game-input -type f -path '*/Binaries/Win32/DMC-DevilMayCry.exe' -print -quit)"
+            if [[ -n "$exe" ]]; then
+              game_dir="${exe%/Binaries/Win32/DMC-DevilMayCry.exe}"
+              echo "dir=$game_dir" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          echo "::error::Original DmC PC files are missing. Supply a private Actions artifact containing Binaries/Win32/DMC-DevilMayCry.exe via workflow_dispatch (game_artifact_run_id + game_artifact_name), or make the game folder available in the runner workspace."
+          exit 1
+
+      - name: Set up Python for deterministic recomp generation
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+
+      - name: Install recomp generator dependencies
+        run: python -m pip install --upgrade pefile capstone
+
+      - name: Apply pinned pcrecomp lifting patch
+        run: |
+          git -C tools/pcrecomp apply --check shims/third_party/patches/pcrecomp-lift32_cpu.patch
+          git -C tools/pcrecomp apply shims/third_party/patches/pcrecomp-lift32_cpu.patch
+
+      - name: Generate and verify lifted game sources
+        run: |
+          python tools/regen_recomp.py --game-dir "${{ steps.game.outputs.dir }}" --workers 4
+
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
+
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
         with:
           packages: 'platform-tools'
+
       - name: Install Android build components
         run: |
           yes | sdkmanager --licenses >/dev/null
           sdkmanager "platforms;android-34" "build-tools;34.0.0" "ndk;27.1.12297006" "cmake;3.22.1"
+
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.11.1'
+
       - name: Build debug APK
         working-directory: android
         run: gradle --no-daemon --stacktrace assembleDebug
+
       - name: Verify APK
         run: |
           APK="android/app/build/outputs/apk/debug/app-debug.apk"
           test -s "$APK"
           ls -lh "$APK"
           sha256sum "$APK" | tee android/app/build/outputs/apk/debug/SHA256SUMS.txt
+
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
